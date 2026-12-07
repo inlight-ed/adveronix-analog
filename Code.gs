@@ -1,0 +1,1101 @@
+/**
+ * Бесплатный коннектор рекламных данных для Google Таблиц (аналог Adveronix). v2.1
+ * v2.1: накопление истории по датам (вместо полной перезаписи) и вход через OAuth для Яндекса, Meta и TikTok.
+ * Командная версия: замок от гонок, дедлайн внутри циклов, авто-докачка с защитой
+ * от вечных повторов, ретраи по кодам площадок, Telegram-алерты, защита листов.
+ *
+ * Источники: META, TIKTOK, GA4, GSC, YANDEX_DIRECT, YANDEX_METRIKA.
+ * Google Ads — отдельный скрипт GoogleAds.js (запускается внутри кабинета).
+ */
+
+// ===================== НАСТРОЙКИ =====================
+
+const CONFIG_SHEET = 'Отчёты';
+const META_API_VERSION = 'v26.0';
+const TIKTOK_API = 'https://business-api.tiktok.com/open_api/v1.3';
+const YANDEX_DIRECT_REPORTS_URL = 'https://api.direct.yandex.com/json/v5/reports';
+const YANDEX_METRIKA_URL = 'https://api-metrika.yandex.net/stat/v1/data';
+
+const MAX_RUNTIME_MS = 4.5 * 60 * 1000;   // бюджет на прогон (лимит Google — 6 мин)
+const ROW_TIME_RESERVE_MS = 60 * 1000;    // не начинать строку, если осталось меньше
+const CHECK_MARGIN_MS = 30 * 1000;        // запас до дедлайна внутри циклов
+const MAX_ROW_ATTEMPTS = 2;               // попыток на строку, потом ❌ и дальше
+const WATCHDOG_MS = 10 * 60 * 1000;       // «сторож» на случай жёсткого обрыва
+const PROTECT_DATA_SHEETS = true;         // защита листов-выгрузок (warning-only)
+
+// Meta отдаёт rate-limit как HTTP 400 с этими error.code — их надо ретраить
+const META_RETRY_CODES = [1, 2, 4, 17, 32, 613, 80000, 80001, 80002, 80003, 80004];
+
+let RUN_DEADLINE = 0;                     // ставится на каждый прогон
+
+const HEADERS = [
+  'Вкл', 'Источник', 'ID аккаунта / ресурса', 'Лист для данных', 'Период',
+  'Уровень / тип отчёта', 'Разбивки (через запятую)', 'Метрики / поля (через запятую)',
+  'Доп. параметры (key=value; ...)', 'Статус', 'Обновлено', 'Строк'
+];
+const COL = { ON: 1, SOURCE: 2, ACCOUNT: 3, SHEET: 4, PERIOD: 5, LEVEL: 6, DIMS: 7, METRICS: 8, EXTRA: 9, STATUS: 10, UPDATED: 11, ROWS: 12 };
+
+const TOKEN_KEYS = {
+  META_TOKEN: 'Meta (Facebook / Instagram) — токен доступа',
+  TIKTOK_TOKEN: 'TikTok — Access Token',
+  YANDEX_TOKEN: 'Яндекс — OAuth-токен (общий для Директа и Метрики)'
+};
+
+// Токен-ключ → OAuth-провайдер. OAuth-токен имеет приоритет над введённым вручную.
+const TOKEN_PROVIDER = { META_TOKEN: 'meta', TIKTOK_TOKEN: 'tiktok', YANDEX_TOKEN: 'yandex' };
+
+// Колонка даты, по которой выгрузка дописывается в историю. Нет такой колонки — лист перезаписывается целиком.
+const DATE_HEADER = /^(date|date_start|stat_time_day|segments\.date)$/i;
+
+const PERIODS = ['YESTERDAY', 'TODAY', 'LAST_7_DAYS', 'LAST_14_DAYS', 'LAST_30_DAYS', 'LAST_90_DAYS',
+  'THIS_MONTH', 'LAST_MONTH', 'THIS_YEAR'];
+
+const CONNECTORS = {
+  META: metaAds_,
+  TIKTOK: tiktokAds_,
+  GA4: ga4_,
+  GSC: searchConsole_,
+  YANDEX_DIRECT: yandexDirect_,
+  YANDEX_METRIKA: yandexMetrika_
+};
+
+// ===================== МЕНЮ =====================
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('📊 Коннектор')
+    .addItem('Обновить все отчёты', 'refreshAll')
+    .addItem('Обновить выбранную строку', 'refreshSelected')
+    .addSeparator()
+    .addItem('Создать / восстановить лист настроек', 'setupConfigSheet')
+    .addItem('Ввести токены доступа', 'setTokens')
+    .addItem('TikTok: получить токен по auth_code', 'tiktokExchangeCode')
+    .addSubMenu(SpreadsheetApp.getUi().createMenu('🔐 Вход через OAuth')
+      .addItem('Яндекс (Директ и Метрика)', 'oauthLoginYandex')
+      .addItem('Meta (Facebook / Instagram)', 'oauthLoginMeta')
+      .addItem('TikTok', 'oauthLoginTiktok')
+      .addSeparator()
+      .addItem('Статус подключений', 'oauthShowStatus')
+      .addItem('Отключить…', 'oauthDisconnect'))
+    .addItem('Настроить Telegram-алерты', 'setupTelegramAlerts')
+    .addSeparator()
+    .addItem('Включить ежедневное обновление', 'enableDailyTrigger')
+    .addItem('Выключить автообновление', 'disableTriggers')
+    .addToUi();
+}
+
+function setupConfigSheet() {
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(CONFIG_SHEET);
+  const isNew = !sh;
+  if (isNew) sh = ss.insertSheet(CONFIG_SHEET, 0);
+
+  sh.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS])
+    .setFontWeight('bold').setBackground('#1f2937').setFontColor('#ffffff').setWrap(true);
+  sh.setFrozenRows(1);
+
+  if (isNew || sh.getLastRow() < 2) {
+    const examples = [
+      [false, 'META', 'act_1234567890', 'Meta', 'LAST_30_DAYS', 'campaign', 'publisher_platform', 'campaign_name,impressions,clicks,spend,ctr,cpc,actions', ''],
+      [false, 'TIKTOK', '7000000000000000000', 'TikTok', 'LAST_30_DAYS', 'AUCTION_CAMPAIGN', 'campaign_id,stat_time_day', 'campaign_name,spend,impressions,clicks,ctr,cpc,conversion', ''],
+      [false, 'GA4', '123456789', 'GA4', 'LAST_30_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions,totalUsers,newUsers,keyEvents,totalRevenue', ''],
+      [false, 'GSC', 'sc-domain:example.com', 'Search Console', 'LAST_30_DAYS', 'web', 'date,query', '', 'max_rows=50000'],
+      [false, 'YANDEX_DIRECT', '', 'Директ', 'LAST_30_DAYS', 'CAMPAIGN_PERFORMANCE_REPORT', 'Date,CampaignName', 'Impressions,Clicks,Cost,Ctr,AvgCpc,Conversions', 'vat=NO'],
+      [false, 'YANDEX_METRIKA', '12345678', 'Метрика', 'LAST_30_DAYS', '', 'date,lastsignTrafficSource', 'visits,users,pageviews,bounceRate,avgVisitDurationSeconds', '']
+    ];
+    sh.getRange(2, 1, examples.length, examples[0].length).setValues(examples);
+  }
+
+  if (sh.getMaxRows() < 51) sh.insertRowsAfter(sh.getMaxRows(), 51 - sh.getMaxRows());
+  const rows = sh.getMaxRows() - 1;
+  sh.getRange(2, COL.ON, rows, 1).insertCheckboxes();
+  sh.getRange(2, COL.SOURCE, rows, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation().requireValueInList(Object.keys(CONNECTORS), true).setAllowInvalid(false).build());
+  sh.getRange(2, COL.PERIOD, rows, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation().requireValueInList(PERIODS, true).setAllowInvalid(true)
+      .setHelpText('Можно выбрать из списка, указать LAST_N_DAYS (например LAST_60_DAYS) или диапазон 2026-01-01:2026-01-31').build());
+  sh.getRange(2, COL.ACCOUNT, rows, 1).setNumberFormat('@');
+
+  const widths = [50, 140, 190, 130, 120, 200, 220, 330, 220, 260, 140, 70];
+  widths.forEach((w, i) => sh.setColumnWidth(i + 1, w));
+  ss.setActiveSheet(sh);
+  toast_('Лист «' + CONFIG_SHEET + '» готов. Заполните строки и отметьте «Вкл».');
+}
+
+function setTokens() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  for (const key of Object.keys(TOKEN_KEYS)) {
+    const current = props.getProperty(key);
+    const status = current ? 'сейчас задан (…' + current.slice(-4) + ')' : 'сейчас не задан';
+    const r = ui.prompt(TOKEN_KEYS[key],
+      status + '\n\nВставьте новый токен. Пусто — оставить как есть, «-» — удалить.',
+      ui.ButtonSet.OK_CANCEL);
+    if (r.getSelectedButton() !== ui.Button.OK) return;
+    const val = r.getResponseText().trim();
+    if (val === '-') props.deleteProperty(key);
+    else if (val) props.setProperty(key, val);
+  }
+  ui.alert('Токены сохранены в свойствах скрипта (в ячейках таблицы они не видны).');
+}
+
+function tiktokExchangeCode() {
+  const ui = SpreadsheetApp.getUi();
+  const ask = (title) => {
+    const r = ui.prompt(title, ui.ButtonSet.OK_CANCEL);
+    return r.getSelectedButton() === ui.Button.OK ? r.getResponseText().trim() : null;
+  };
+  const appId = ask('TikTok: App ID приложения'); if (appId === null) return;
+  const secret = ask('TikTok: Secret приложения'); if (secret === null) return;
+  const authCode = ask('TikTok: auth_code (параметр из адреса после авторизации)'); if (authCode === null) return;
+  const j = fetchJson_(TIKTOK_API + '/oauth2/access_token/', {
+    method: 'post', contentType: 'application/json',
+    payload: JSON.stringify({ app_id: appId, secret: secret, auth_code: authCode })
+  });
+  if (j.code !== 0) throw new Error('TikTok: ' + j.message + ' (code ' + j.code + ')');
+  PropertiesService.getScriptProperties().setProperty('TIKTOK_TOKEN', j.data.access_token);
+  ui.alert('Токен TikTok сохранён.\n\nДоступные рекламные кабинеты (advertiser_id):\n' +
+    ((j.data.advertiser_ids || []).join('\n') || '—'));
+}
+
+function setupTelegramAlerts() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  const ask = (title, cur) => {
+    const r = ui.prompt(title, (cur ? 'Сейчас задано. ' : '') + 'Пусто — оставить, «-» — удалить.', ui.ButtonSet.OK_CANCEL);
+    return r.getSelectedButton() === ui.Button.OK ? r.getResponseText().trim() : null;
+  };
+  const bot = ask('Telegram: токен бота (от @BotFather)', props.getProperty('TG_BOT_TOKEN')); if (bot === null) return;
+  const chat = ask('Telegram: chat_id группы (например -1001234567890)', props.getProperty('TG_CHAT_ID')); if (chat === null) return;
+  if (bot === '-') props.deleteProperty('TG_BOT_TOKEN'); else if (bot) props.setProperty('TG_BOT_TOKEN', bot);
+  if (chat === '-') props.deleteProperty('TG_CHAT_ID'); else if (chat) props.setProperty('TG_CHAT_ID', chat);
+  const b = props.getProperty('TG_BOT_TOKEN'), c = props.getProperty('TG_CHAT_ID');
+  if (b && c) {
+    notify_('✅ Коннектор: алерты подключены к этому чату.');
+    ui.alert('Готово. Если бот добавлен в чат — там появилось тестовое сообщение.');
+  } else {
+    ui.alert('Сохранено. Алерты выключены, пока не заданы оба поля.');
+  }
+}
+
+// ===================== ЗАПУСК =====================
+
+function refreshAll() {
+  runFrom_(2);
+}
+
+function runFrom_(startRow) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) { toast_('Уже идёт обновление — дождитесь окончания.'); return; }
+  try { runLocked_(startRow); } finally { lock.releaseLock(); }
+}
+
+/** Продолжение после паузы или жёсткого обрыва (вызывается временным триггером). */
+function continueRefresh() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return;   // активный прогон сам управляет цепочкой
+  try {
+    deleteTriggersFor_('continueRefresh');
+    const start = Number(PropertiesService.getScriptProperties().getProperty('RESUME_ROW') || 2);
+    runLocked_(start);
+  } finally { lock.releaseLock(); }
+}
+
+function runLocked_(startRow) {
+  RUN_DEADLINE = Date.now() + MAX_RUNTIME_MS;
+  const props = PropertiesService.getScriptProperties();
+
+  // «Сторож»: если Google убьёт выполнение жёстко, триггер поднимет цепочку
+  deleteTriggersFor_('continueRefresh');
+  ScriptApp.newTrigger('continueRefresh').timeBased().after(WATCHDOG_MS).create();
+
+  const sh = getConfigSheet_();
+  const last = sh.getLastRow();
+  for (let r = Math.max(2, startRow); r <= last; r++) {
+    const row = sh.getRange(r, 1, 1, HEADERS.length).getValues()[0];
+    if (row[COL.ON - 1] !== true || !String(row[COL.SOURCE - 1]).trim()) continue;
+    if (RUN_DEADLINE - Date.now() < ROW_TIME_RESERVE_MS) { scheduleResume_(r); return; }
+    props.setProperty('RESUME_ROW', String(r));   // маркер ДО запуска строки
+    const res = runRow_(sh, r, row);
+    if (res === 'RESUME') { scheduleResume_(r); return; }
+    if (res && res.error) pushError_('Строка ' + r + ' [' + row[COL.SOURCE - 1] + ' → ' + row[COL.SHEET - 1] + ']: ' + res.error);
+  }
+
+  deleteTriggersFor_('continueRefresh');
+  props.deleteProperty('RESUME_ROW');
+  clearAttempts_();
+  flushErrors_();
+  toast_('Обновление завершено.');
+}
+
+function scheduleResume_(r) {
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty('RESUME_ROW', String(r));
+  deleteTriggersFor_('continueRefresh');
+  ScriptApp.newTrigger('continueRefresh').timeBased().after(60 * 1000).create();
+  toast_('Лимит времени близко — продолжу со строки ' + r + ' примерно через минуту.');
+}
+
+function refreshSelected() {
+  const sh = getConfigSheet_();
+  const active = SpreadsheetApp.getActiveSheet();
+  if (active.getName() !== CONFIG_SHEET) throw new Error('Выделите строку на листе «' + CONFIG_SHEET + '»');
+  const r = active.getActiveCell().getRow();
+  if (r < 2) throw new Error('Выделите строку с отчётом (не заголовок)');
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error('Сейчас идёт другое обновление — попробуйте через минуту.');
+  try {
+    RUN_DEADLINE = Date.now() + MAX_RUNTIME_MS;
+    const row = sh.getRange(r, 1, 1, HEADERS.length).getValues()[0];
+    runRow_(sh, r, row);   // при нехватке времени останется статус ⏸ — повторите вручную
+  } finally { lock.releaseLock(); }
+}
+
+/** Возвращает null (ок), 'RESUME' (нужна докачка) или {error}. */
+function runRow_(sh, r, row) {
+  const props = PropertiesService.getScriptProperties();
+  const attKey = 'ATT_' + r;
+  const attempts = Number(props.getProperty(attKey) || 0) + 1;
+  props.setProperty(attKey, String(attempts));
+  sh.getRange(r, COL.STATUS).setValue('⏳ Загрузка…');
+  SpreadsheetApp.flush();
+  try {
+    const cfg = parseRow_(row);
+    const table = cfg.connector(cfg);
+    const written = writeTable_(cfg.sheet, table, { from: cfg.from, to: cfg.to }, cfg);
+    sh.getRange(r, COL.STATUS, 1, 3).setValues([['✅ OK  ' + cfg.from + ' → ' + cfg.to +
+      (written === 'EMPTY' ? ' (данных нет — лист не менялся)' : ''), new Date(), table.rows.length]]);
+    props.deleteProperty(attKey);
+    return null;
+  } catch (e) {
+    const msg = String(e && e.message || e);
+    if (msg === 'TIME_BUDGET') {
+      if (attempts >= MAX_ROW_ATTEMPTS) {
+        props.deleteProperty(attKey);
+        const err = 'Не уложился в лимит времени за ' + MAX_ROW_ATTEMPTS + ' попытки — сузьте период или уберите разбивки';
+        sh.getRange(r, COL.STATUS, 1, 3).setValues([['❌ ' + err, new Date(), '']]);
+        return { error: err };
+      }
+      sh.getRange(r, COL.STATUS).setValue('⏸ Не хватило времени — продолжу через минуту (попытка ' + (attempts + 1) + ')');
+      SpreadsheetApp.flush();
+      return 'RESUME';
+    }
+    props.deleteProperty(attKey);
+    console.error(e);
+    const err = msg.slice(0, 500);
+    sh.getRange(r, COL.STATUS, 1, 3).setValues([['❌ ' + err, new Date(), '']]);
+    return { error: err };
+  }
+}
+
+function parseRow_(row) {
+  const source = String(row[COL.SOURCE - 1]).trim().toUpperCase();
+  const connector = CONNECTORS[source];
+  if (!connector) throw new Error('Неизвестный источник «' + source + '». Допустимо: ' + Object.keys(CONNECTORS).join(', '));
+  const period = resolvePeriod_(String(row[COL.PERIOD - 1] || '').trim());
+  const extra = parseExtra_(row[COL.EXTRA - 1]);
+  const mode = String(extra.mode || '').toLowerCase();
+  delete extra.mode;   // служебный параметр (upsert / replace), в API не передаётся
+  if (['', 'upsert', 'replace'].indexOf(mode) < 0) throw new Error('mode=' + mode + ': допустимо upsert или replace');
+  return {
+    source: source,
+    connector: connector,
+    account: String(row[COL.ACCOUNT - 1] || '').trim(),
+    sheet: String(row[COL.SHEET - 1] || '').trim() || source,
+    from: period.from,
+    to: period.to,
+    level: String(row[COL.LEVEL - 1] || '').trim(),
+    dims: splitList_(row[COL.DIMS - 1]),
+    metrics: splitList_(row[COL.METRICS - 1]),
+    extra: extra,
+    mode: mode
+  };
+}
+
+// ===================== META ADS =====================
+
+function metaAds_(c) {
+  const token = getToken_('META_TOKEN');
+  const acc = 'act_' + c.account.replace(/^act_/, '');
+  if (!/^act_\d+$/.test(acc)) throw new Error('ID кабинета Meta должен быть вида act_123456 или 123456');
+
+  const fields = c.metrics.length ? c.metrics : ['campaign_name', 'impressions', 'clicks', 'spend', 'ctr', 'cpc', 'actions'];
+  const params = Object.assign({
+    level: c.level || 'campaign',
+    fields: fields.join(','),
+    time_range: JSON.stringify({ since: c.from, until: c.to }),
+    time_increment: '1',
+    limit: '500'
+  }, c.extra);
+  if (c.dims.length) params.breakdowns = c.dims.join(',');
+
+  const daily = String(params.time_increment) === '1';
+  const opts = { headers: { Authorization: 'Bearer ' + token } };   // токен — в заголовке, не в URL
+  const objs = [];
+  let url = 'https://graph.facebook.com/' + META_API_VERSION + '/' + acc + '/insights?' + qs_(params);
+  while (url) {
+    checkTime_();
+    const j = fetchJson_(url, opts);
+    (j.data || []).forEach(rec => objs.push(flattenMeta_(rec, daily)));
+    url = j.paging && j.paging.next ? j.paging.next : null;
+    // токен уходит в заголовке — не отправляем его на чужой хост, если в ответе подменена ссылка
+    if (url && url.indexOf('https://graph.facebook.com/') !== 0) throw new Error('Meta вернула недопустимую ссылку следующей страницы — выгрузка остановлена.');
+  }
+  return recordsToTable_(objs, ['date_start'].concat(c.dims, fields));
+}
+
+/** Разворачивает массивы вида actions: [{action_type, value}] в колонки actions:purchase и т.п. */
+function flattenMeta_(rec, daily) {
+  const out = { date_start: rec.date_start };
+  Object.keys(rec).forEach(k => {
+    if (k === 'date_start' || (daily && k === 'date_stop')) return;
+    const v = rec[k];
+    if (Array.isArray(v)) {
+      let expanded = false;
+      v.forEach(item => {
+        if (item && item.action_type !== undefined) { out[k + ':' + item.action_type] = item.value; expanded = true; }
+      });
+      if (!expanded) out[k] = JSON.stringify(v);
+    } else if (v !== null && typeof v === 'object') {
+      out[k] = JSON.stringify(v);
+    } else {
+      out[k] = v;
+    }
+  });
+  return out;
+}
+
+// ===================== TIKTOK ADS =====================
+
+function tiktokAds_(c) {
+  const token = getToken_('TIKTOK_TOKEN');
+  if (!/^\d+$/.test(c.account)) throw new Error('Укажите advertiser_id TikTok (только цифры)');
+  const dims = c.dims.length ? c.dims : ['campaign_id', 'stat_time_day'];
+  const metrics = c.metrics.length ? c.metrics : ['campaign_name', 'spend', 'impressions', 'clicks', 'ctr', 'cpc', 'conversion'];
+
+  const objs = [];
+  const chunks = splitRange_(c.from, c.to, 30);
+  for (let ci = 0; ci < chunks.length; ci++) {
+    checkTime_();
+    const range = chunks[ci];
+    let page = 1;
+    let totalPages = 1;
+    do {
+      checkTime_();
+      const params = Object.assign({
+        advertiser_id: c.account,
+        report_type: 'BASIC',
+        data_level: c.level || 'AUCTION_CAMPAIGN',
+        dimensions: JSON.stringify(dims),
+        metrics: JSON.stringify(metrics),
+        start_date: range[0],
+        end_date: range[1],
+        page: String(page),
+        page_size: '1000'
+      }, c.extra);
+      const j = fetchJson_(TIKTOK_API + '/report/integrated/get/?' + qs_(params), { headers: { 'Access-Token': token } });
+      if (j.code !== 0) throw new Error('TikTok: ' + j.message + ' (code ' + j.code + ')');
+      (j.data.list || []).forEach(it => {
+        const o = Object.assign({}, it.dimensions, it.metrics);
+        if (o.stat_time_day) o.stat_time_day = String(o.stat_time_day).slice(0, 10);
+        if (o.stat_time_hour) o.stat_time_hour = String(o.stat_time_hour).slice(0, 16);
+        objs.push(o);
+      });
+      totalPages = (j.data.page_info && j.data.page_info.total_page) || 1;
+      page++;
+    } while (page <= totalPages);
+  }
+  return recordsToTable_(objs, dims.concat(metrics));
+}
+
+// ===================== GOOGLE ANALYTICS 4 =====================
+
+function ga4_(c) {
+  if (typeof AnalyticsData === 'undefined') {
+    throw new Error('Не подключён сервис AnalyticsData. Редактор скриптов → «Сервисы» (+) → Google Analytics Data API');
+  }
+  const property = 'properties/' + c.account.replace(/^properties\//, '');
+  const dims = c.dims.length ? c.dims : ['date', 'sessionDefaultChannelGroup'];
+  const metrics = c.metrics.length ? c.metrics : ['sessions', 'totalUsers', 'newUsers', 'keyEvents', 'totalRevenue'];
+  const headers = dims.concat(metrics);
+  const rows = [];
+  const limit = 100000;
+  let offset = 0;
+  while (true) {
+    checkTime_();
+    const req = {
+      dateRanges: [{ startDate: c.from, endDate: c.to }],
+      dimensions: dims.map(name => ({ name: name })),
+      metrics: metrics.map(name => ({ name: name })),
+      limit: limit,
+      offset: offset
+    };
+    const res = AnalyticsData.Properties.runReport(req, property);
+    (res.rows || []).forEach(r => {
+      const d = (r.dimensionValues || []).map((v, i) => dims[i] === 'date' ? ymd_(v.value) : v.value);
+      const m = (r.metricValues || []).map(v => v.value);
+      rows.push(d.concat(m).map((v, i) => normalize_(headers[i], v)));
+    });
+    offset += limit;
+    if (!res.rows || offset >= (res.rowCount || 0)) break;
+  }
+  return { headers: headers, rows: rows };
+}
+
+// ===================== GOOGLE SEARCH CONSOLE =====================
+
+function searchConsole_(c) {
+  if (!c.account) throw new Error('Укажите ресурс: sc-domain:example.com или https://example.com/');
+  const dims = c.dims.length ? c.dims : ['date', 'query'];
+  const maxRows = Number(c.extra.max_rows || 100000);
+  const url = 'https://searchconsole.googleapis.com/webmasters/v3/sites/' + encodeURIComponent(c.account) + '/searchAnalytics/query';
+  const pageSize = 25000;
+  const rows = [];
+  let startRow = 0;
+  while (rows.length < maxRows) {
+    checkTime_();
+    const body = {
+      startDate: c.from,
+      endDate: c.to,
+      dimensions: dims,
+      type: c.level || 'web',
+      dataState: c.extra.dataState || 'final',
+      rowLimit: pageSize,
+      startRow: startRow
+    };
+    const j = fetchJson_(url, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(body),
+      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }
+    });
+    const part = j.rows || [];
+    part.forEach(r => rows.push(r.keys.concat([r.clicks, r.impressions, r.ctr, r.position])));
+    if (part.length < pageSize) break;
+    startRow += pageSize;
+  }
+  return { headers: dims.concat(['clicks', 'impressions', 'ctr', 'position']), rows: rows.slice(0, maxRows) };
+}
+
+// ===================== ЯНДЕКС ДИРЕКТ =====================
+
+/** Детерминированное имя отчёта Директа: gs_ + первые 16 hex-символов SHA-256 от параметров. */
+function directReportName_(params) {
+  const copy = Object.assign({}, params);
+  delete copy.ReportName;
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, JSON.stringify(copy), Utilities.Charset.UTF_8);
+  return 'gs_' + bytes.map(b => ('0' + (b & 0xff).toString(16)).slice(-2)).join('').slice(0, 16);
+}
+
+function yandexDirect_(c) {
+  const token = getToken_('YANDEX_TOKEN');
+  const fields = uniq_(c.dims.concat(c.metrics.length ? c.metrics
+    : (c.dims.length ? [] : ['Date', 'CampaignName']).concat(['Impressions', 'Clicks', 'Cost', 'Ctr', 'AvgCpc', 'Conversions'])));
+
+  const params = {
+    SelectionCriteria: { DateFrom: c.from, DateTo: c.to },
+    FieldNames: fields,
+    ReportName: '',   // заполняется ниже хэшем параметров
+    ReportType: c.level || 'CAMPAIGN_PERFORMANCE_REPORT',
+    DateRangeType: 'CUSTOM_DATE',
+    Format: 'TSV',
+    IncludeVAT: String(c.extra.vat || 'NO').toUpperCase(),
+    IncludeDiscount: 'NO'
+  };
+  if (c.extra.goals) params.Goals = splitList_(c.extra.goals).map(Number).filter(n => !isNaN(n));
+  if (c.extra.attribution) params.AttributionModels = splitList_(c.extra.attribution);
+  // Имя отчёта = хэш параметров: повторный запрос (докачка после 201/202 или повтор прогона)
+  // попадает в тот же офлайн-отчёт, а не создаёт новый в очереди Директа.
+  params.ReportName = directReportName_(params);
+
+  const headers = {
+    Authorization: 'Bearer ' + token,
+    'Accept-Language': 'ru',
+    processingMode: 'auto',
+    returnMoneyInMicros: 'false',
+    skipReportHeader: 'true',
+    skipReportSummary: 'true'
+  };
+  if (c.account) headers['Client-Login'] = c.account;   // нужно только агентским аккаунтам
+
+  const opt = {
+    method: 'post',
+    contentType: 'application/json; charset=utf-8',
+    payload: JSON.stringify({ params: params }),
+    headers: headers,
+    muteHttpExceptions: true
+  };
+
+  // дедлайн привязан к общему бюджету прогона
+  const deadline = Math.min(Date.now() + 3 * 60 * 1000, RUN_DEADLINE ? RUN_DEADLINE - CHECK_MARGIN_MS : Infinity);
+  while (true) {
+    checkTime_();
+    const resp = UrlFetchApp.fetch(YANDEX_DIRECT_REPORTS_URL, opt);
+    const code = resp.getResponseCode();
+    if (code === 200) {
+      const lines = resp.getContentText().split('\n').filter(l => l.trim() !== '');
+      if (!lines.length) return { headers: fields, rows: [] };
+      const head = lines[0].split('\t');
+      const rows = lines.slice(1).map(l => l.split('\t').map((v, i) => v === '--' ? '' : normalize_(head[i], v)));
+      return { headers: head, rows: rows };
+    }
+    if (code === 201 || code === 202) {   // отчёт формируется в офлайне — ждём
+      const h = lowerKeys_(resp.getHeaders());
+      const wait = Math.min(Number(h.retryin || 10), 60);
+      if (Date.now() + wait * 1000 > deadline) throw new Error('TIME_BUDGET');   // авто-докачка через минуту
+      Utilities.sleep(wait * 1000);
+      continue;
+    }
+    let msg = resp.getContentText();
+    try {
+      const e = JSON.parse(msg).error;
+      msg = e.error_string + (e.error_detail ? ': ' + e.error_detail : '') + ' (код ' + e.error_code + ')';
+    } catch (ignore) { msg = msg.slice(0, 300); }
+    throw new Error('Директ: ' + msg);
+  }
+}
+
+// ===================== ЯНДЕКС МЕТРИКА =====================
+
+function yandexMetrika_(c) {
+  const token = getToken_('YANDEX_TOKEN');
+  if (!/^\d+$/.test(c.account)) throw new Error('Укажите номер счётчика Метрики (только цифры)');
+  const pre = s => s.indexOf(':') >= 0 ? s : 'ym:s:' + s;
+  const dims = (c.dims.length ? c.dims : ['date', 'lastsignTrafficSource']).map(pre);
+  const metrics = (c.metrics.length ? c.metrics : ['visits', 'users', 'pageviews', 'bounceRate', 'avgVisitDurationSeconds']).map(pre);
+  const headers = dims.concat(metrics).map(h => h.replace(/^ym:[a-z]+:/, ''));
+
+  const rows = [];
+  const limit = 100000;
+  let offset = 1;
+  while (true) {
+    checkTime_();
+    const params = Object.assign({
+      ids: c.account,
+      dimensions: dims.join(','),
+      metrics: metrics.join(','),
+      date1: c.from,
+      date2: c.to,
+      accuracy: 'full',
+      limit: String(limit),
+      offset: String(offset)
+    }, c.extra);
+    const j = fetchJson_(YANDEX_METRIKA_URL + '?' + qs_(params), { headers: { Authorization: 'OAuth ' + token } });
+    (j.data || []).forEach(d => {
+      const row = d.dimensions.map(x => x.name).concat(d.metrics);
+      rows.push(row.map((v, i) => normalize_(headers[i], v)));
+    });
+    offset += limit;
+    if (!j.data || !j.data.length || offset > (j.total_rows || 0)) break;
+  }
+  return { headers: headers, rows: rows };
+}
+
+// ===================== АВТООБНОВЛЕНИЕ =====================
+
+function enableDailyTrigger() {
+  const ui = SpreadsheetApp.getUi();
+  const r = ui.prompt('Ежедневное обновление', 'В котором часу запускать (0–23)? По умолчанию 6.', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  let hour = parseInt(r.getResponseText(), 10);
+  if (isNaN(hour) || hour < 0 || hour > 23) hour = 6;
+  deleteTriggersFor_('refreshAll');
+  ScriptApp.newTrigger('refreshAll').timeBased().everyDays(1).atHour(hour).create();
+  ui.alert('Готово: все включённые отчёты будут обновляться каждый день около ' + hour + ':00.\n\n' +
+    'Важно: час — в часовом поясе ПРОЕКТА Apps Script (манифест). Проверьте, что он совпадает с поясом таблицы.\n' +
+    'Триггер работает от имени того, кто его создал — для команды ставьте под сервисным аккаунтом.');
+}
+
+function disableTriggers() {
+  deleteTriggersFor_('refreshAll');
+  deleteTriggersFor_('continueRefresh');
+  const props = PropertiesService.getScriptProperties();
+  props.deleteProperty('RESUME_ROW');
+  props.deleteProperty('RUN_ERRORS');
+  clearAttempts_();
+  SpreadsheetApp.getUi().alert('Автообновление выключено.');
+}
+
+function deleteTriggersFor_(fn) {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === fn) ScriptApp.deleteTrigger(t);
+  });
+}
+
+// ===================== ДЕДЛАЙН, ОШИБКИ, АЛЕРТЫ =====================
+
+function checkTime_() {
+  if (RUN_DEADLINE && Date.now() > RUN_DEADLINE - CHECK_MARGIN_MS) throw new Error('TIME_BUDGET');
+}
+
+function pushError_(msg) {
+  const props = PropertiesService.getScriptProperties();
+  let arr = [];
+  try { arr = JSON.parse(props.getProperty('RUN_ERRORS') || '[]'); } catch (ignore) {}
+  arr.push(String(msg).slice(0, 400));
+  props.setProperty('RUN_ERRORS', JSON.stringify(arr.slice(-12)));   // лимит свойства ~9 КБ
+}
+
+function flushErrors_() {
+  const props = PropertiesService.getScriptProperties();
+  const raw = props.getProperty('RUN_ERRORS');
+  props.deleteProperty('RUN_ERRORS');
+  if (!raw) return;
+  let arr = [];
+  try { arr = JSON.parse(raw); } catch (ignore) { return; }
+  if (!arr.length) return;
+  notify_('❌ Коннектор: ошибок ' + arr.length + '\n' + SpreadsheetApp.getActive().getUrl() + '\n\n' + arr.join('\n'));
+}
+
+function clearAttempts_() {
+  const props = PropertiesService.getScriptProperties();
+  props.getKeys().forEach(k => { if (k.indexOf('ATT_') === 0) props.deleteProperty(k); });
+}
+
+function notify_(text) {
+  const props = PropertiesService.getScriptProperties();
+  const bot = props.getProperty('TG_BOT_TOKEN');
+  const chat = props.getProperty('TG_CHAT_ID');
+  if (!bot || !chat) { console.log('Алерт (Telegram не настроен): ' + text); return; }
+  try {
+    UrlFetchApp.fetch('https://api.telegram.org/bot' + bot + '/sendMessage', {
+      method: 'post',
+      payload: { chat_id: chat, text: String(text).slice(0, 4000) },
+      muteHttpExceptions: true
+    });
+  } catch (e) { console.error(e); }
+}
+
+// ===================== OAUTH (Яндекс, Meta, TikTok) =====================
+// Вход через окно провайдера вместо копирования токена. Redirect URI — один для всех платформ:
+//   https://script.google.com/macros/d/<ID_СКРИПТА>/usercallback
+// Ключи приложения и токены лежат в свойствах скрипта, как и ручные токены: токен общий для команды,
+// достаточно войти один раз (любым участником с доступом к таблице). Срок действия продлевается сам, где платформа позволяет.
+
+const OAUTH = {
+  yandex: {
+    title: 'Яндекс (Директ и Метрика)', codeParam: 'code', refreshBeforeMs: 30 * 864e5,
+    appHelp: 'oauth.yandex.ru → «Создать приложение» → платформа «Веб-сервисы». Права: Яндекс Директ API и Метрика (чтение статистики). Нужны ID и пароль приложения.',
+    authorizeUrl: (app, redirect, state) => 'https://oauth.yandex.ru/authorize?' + qs_({
+      response_type: 'code', client_id: app.id, redirect_uri: redirect, state: state }),
+    exchange: (app, redirect, code) => oauthYandexToken_(fetchJson_('https://oauth.yandex.ru/token', {
+      method: 'post', payload: { grant_type: 'authorization_code', code: code, client_id: app.id, client_secret: app.secret } })),
+    refresh: (app, tok) => tok.refreshToken ? oauthYandexToken_(fetchJson_('https://oauth.yandex.ru/token', {
+      method: 'post', payload: { grant_type: 'refresh_token', refresh_token: tok.refreshToken, client_id: app.id, client_secret: app.secret } })) : null
+  },
+  meta: {
+    title: 'Meta (Facebook / Instagram)', codeParam: 'code', refreshBeforeMs: 7 * 864e5,
+    appHelp: 'developers.facebook.com → приложение → продукты Facebook Login и Marketing API; в Facebook Login добавьте Redirect URI. Нужны App ID и App Secret. Запрашивается только право ads_read.',
+    authorizeUrl: (app, redirect, state) => 'https://www.facebook.com/' + META_API_VERSION + '/dialog/oauth?' + qs_({
+      client_id: app.id, redirect_uri: redirect, state: state, scope: 'ads_read', response_type: 'code' }),
+    exchange: (app, redirect, code) => {
+      const base = 'https://graph.facebook.com/' + META_API_VERSION + '/oauth/access_token?';
+      const short = fetchJson_(base + qs_({ client_id: app.id, redirect_uri: redirect, client_secret: app.secret, code: code }));
+      if (!short.access_token) throw new Error('Meta не вернула токен');
+      // короткоживущий токен (1–2 ч) меняем на долгоживущий (~60 дней)
+      return oauthMetaToken_(fetchJson_(base + qs_({
+        grant_type: 'fb_exchange_token', client_id: app.id, client_secret: app.secret, fb_exchange_token: short.access_token })));
+    },
+    // refresh_token у Meta нет: продлеваем повторным обменом действующего токена (best effort)
+    refresh: (app, tok) => oauthMetaToken_(fetchJson_('https://graph.facebook.com/' + META_API_VERSION + '/oauth/access_token?' + qs_({
+      grant_type: 'fb_exchange_token', client_id: app.id, client_secret: app.secret, fb_exchange_token: tok.accessToken })))
+  },
+  tiktok: {
+    title: 'TikTok Ads', codeParam: 'auth_code', refreshBeforeMs: 0,
+    appHelp: 'business-api.tiktok.com → My Apps → приложение Marketing API; Advertiser authorization redirect URL = Redirect URI. Нужны App ID и Secret.',
+    authorizeUrl: (app, redirect, state) => 'https://business-api.tiktok.com/portal/auth?' + qs_({
+      app_id: app.id, state: state, redirect_uri: redirect }),
+    exchange: (app, redirect, code) => {
+      const j = fetchJson_(TIKTOK_API + '/oauth2/access_token/', {
+        method: 'post', contentType: 'application/json',
+        payload: JSON.stringify({ app_id: app.id, secret: app.secret, auth_code: code }) });
+      if (j.code !== 0 || !j.data || !j.data.access_token) throw new Error('TikTok: ' + (j.message || 'нет токена') + ' (code ' + j.code + ')');
+      // токен Marketing API не истекает; список кабинетов сохраняем как подсказку для колонки «ID аккаунта»
+      return { accessToken: j.data.access_token, refreshToken: '', expiresAt: 0, advertiserIds: j.data.advertiser_ids || [] };
+    },
+    refresh: null
+  }
+};
+
+function oauthYandexToken_(j) {
+  if (!j.access_token) throw new Error('Яндекс не вернул токен');
+  return { accessToken: j.access_token, refreshToken: j.refresh_token || '', expiresAt: j.expires_in ? Date.now() + j.expires_in * 1000 : 0 };
+}
+
+function oauthMetaToken_(j) {
+  if (!j.access_token) throw new Error('Meta не вернула долгоживущий токен');
+  return { accessToken: j.access_token, refreshToken: '', expiresAt: j.expires_in ? Date.now() + j.expires_in * 1000 : 0 };
+}
+
+function oauthRedirectUri_() {
+  return 'https://script.google.com/macros/d/' + ScriptApp.getScriptId() + '/usercallback';
+}
+
+function oauthEscape_(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function getOauthApp_(pid) {
+  const raw = PropertiesService.getScriptProperties().getProperty('OAUTH_' + pid.toUpperCase() + '_APP');
+  try { const a = raw ? JSON.parse(raw) : null; return a && a.id && a.secret ? a : null; } catch (e) { return null; }
+}
+
+function loadOauthToken_(pid) {
+  const raw = PropertiesService.getScriptProperties().getProperty('OAUTH_' + pid.toUpperCase());
+  try { return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
+}
+
+function saveOauthToken_(pid, tok) {
+  PropertiesService.getScriptProperties().setProperty('OAUTH_' + pid.toUpperCase(), JSON.stringify(tok));
+}
+
+/** Актуальный токен провайдера или null, если вход через OAuth не выполнялся. Продлевает заранее. */
+function getOauthToken_(pid) {
+  const p = OAUTH[pid];
+  let tok = loadOauthToken_(pid);
+  if (!p || !tok || !tok.accessToken) return null;
+  const left = tok.expiresAt ? tok.expiresAt - Date.now() : Infinity;
+  if (left < p.refreshBeforeMs) {
+    const app = getOauthApp_(pid);
+    let fresh = null;
+    if (p.refresh && app) {
+      try { fresh = p.refresh(app, tok); } catch (e) { console.warn('OAuth refresh ' + pid + ': ' + e.message); }
+    }
+    if (fresh) {
+      fresh.refreshToken = fresh.refreshToken || tok.refreshToken;
+      saveOauthToken_(pid, fresh);
+      tok = fresh;
+    } else if (left <= 0) {
+      throw new Error('Вход через OAuth («' + p.title + '») истёк. Меню «📊 Коннектор» → «Вход через OAuth» → войдите заново.');
+    }
+  }
+  return tok.accessToken;
+}
+
+function oauthLoginYandex() { oauthLogin_('yandex'); }
+function oauthLoginMeta() { oauthLogin_('meta'); }
+function oauthLoginTiktok() { oauthLogin_('tiktok'); }
+
+function oauthLogin_(pid) {
+  const ui = SpreadsheetApp.getUi();
+  const p = OAUTH[pid];
+  let app = getOauthApp_(pid);
+  if (!app) {
+    const a = ui.prompt(p.title + ': Client ID', p.appHelp + '\n\nRedirect URI, который нужно указать в приложении:\n' +
+      oauthRedirectUri_() + '\n\nВведите Client ID / App ID:', ui.ButtonSet.OK_CANCEL);
+    if (a.getSelectedButton() !== ui.Button.OK) return;
+    const b = ui.prompt(p.title + ': Client Secret', 'Секрет сохранится в свойствах скрипта (в ячейках его не видно).', ui.ButtonSet.OK_CANCEL);
+    if (b.getSelectedButton() !== ui.Button.OK) return;
+    const id = a.getResponseText().trim(), secret = b.getResponseText().trim();
+    if (!/^[A-Za-z0-9_.\-]{3,100}$/.test(id) || !/^\S{8,200}$/.test(secret)) { ui.alert('Неверный формат Client ID или Secret.'); return; }
+    PropertiesService.getScriptProperties().setProperty('OAUTH_' + pid.toUpperCase() + '_APP', JSON.stringify({ id: id, secret: secret }));
+    app = { id: id, secret: secret };
+  }
+  const state = ScriptApp.newStateToken().withMethod('oauthCallback').withArgument('provider', pid).withTimeout(900).createToken();
+  const url = p.authorizeUrl(app, oauthRedirectUri_(), state);
+  const html = HtmlService.createHtmlOutput(
+    '<div style="font:14px Arial,sans-serif;padding:8px"><p>1. Откройте окно авторизации и подтвердите доступ.</p>' +
+    '<p><a href="' + oauthEscape_(url) + '" target="_blank">Открыть окно авторизации</a></p>' +
+    '<p>2. Когда появится «Готово», закройте его и это окно. Проверить: «Статус подключений».</p></div>')
+    .setWidth(420).setHeight(190);
+  ui.showModalDialog(html, p.title);
+}
+
+/** Вызывается Apps Script по state-токену после редиректа провайдера. Имя функции менять нельзя. */
+function oauthCallback(e) {
+  const prm = (e && e.parameter) || {};
+  const p = OAUTH[prm.provider];
+  const page = (title, text) => HtmlService.createHtmlOutput(
+    '<div style="font:14px Arial,sans-serif;padding:24px"><h3>' + oauthEscape_(title) + '</h3><p>' + oauthEscape_(text) + '</p></div>');
+  const secrets = [];   // маскируем в тексте ошибки: ключ приложения и одноразовый код
+  try {
+    if (!p) throw new Error('Неизвестный провайдер');
+    if (prm.error) throw new Error(String(prm.error_description || prm.error).slice(0, 300));
+    const code = prm[p.codeParam];
+    if (!code) throw new Error('Провайдер не вернул код авторизации');
+    const app = getOauthApp_(prm.provider);
+    if (!app) throw new Error('Не заданы Client ID / Secret приложения');
+    secrets.push(app.secret, code);
+    saveOauthToken_(prm.provider, p.exchange(app, oauthRedirectUri_(), code));
+    return page('Готово', 'Подключено: ' + p.title + '. Закройте это окно и вернитесь в таблицу.');
+  } catch (err) {
+    let msg = String(err && err.message || err);
+    secrets.forEach(x => { if (x) msg = msg.split(x).join('***'); });
+    return page('Ошибка авторизации', msg);
+  }
+}
+
+function oauthShowStatus() {
+  const lines = Object.keys(OAUTH).map(pid => {
+    const tok = loadOauthToken_(pid), app = getOauthApp_(pid);
+    const state = tok ? '✓ подключено' + (tok.expiresAt ? ' (до ' + Utilities.formatDate(new Date(tok.expiresAt), SpreadsheetApp.getActive().getSpreadsheetTimeZone(), 'yyyy-MM-dd') + ')' : '') : '— не подключено';
+    const ids = tok && tok.advertiserIds && tok.advertiserIds.length ? '\n    кабинеты: ' + tok.advertiserIds.join(', ') : '';
+    return OAUTH[pid].title + ': ' + state + (app ? '' : ' (ключи приложения не заданы)') + ids;
+  });
+  SpreadsheetApp.getUi().alert('Вход через OAuth\n\n' + lines.join('\n') + '\n\nRedirect URI:\n' + oauthRedirectUri_());
+}
+
+function oauthDisconnect() {
+  const ui = SpreadsheetApp.getUi();
+  const r = ui.prompt('Отключить OAuth', 'Введите: yandex, meta или tiktok', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  const pid = r.getResponseText().trim().toLowerCase();
+  if (!OAUTH[pid]) { ui.alert('Неизвестный провайдер: ' + pid); return; }
+  const props = PropertiesService.getScriptProperties();
+  props.deleteProperty('OAUTH_' + pid.toUpperCase());
+  if (ui.alert('Также удалить ключи приложения (Client ID / Secret)?', ui.ButtonSet.YES_NO) === ui.Button.YES) {
+    props.deleteProperty('OAUTH_' + pid.toUpperCase() + '_APP');
+  }
+  ui.alert('Отключено: ' + OAUTH[pid].title);
+}
+
+// ===================== ВСПОМОГАТЕЛЬНОЕ =====================
+
+function getConfigSheet_() {
+  const sh = SpreadsheetApp.getActive().getSheetByName(CONFIG_SHEET);
+  if (!sh) throw new Error('Нет листа «' + CONFIG_SHEET + '». Меню «📊 Коннектор» → «Создать / восстановить лист настроек».');
+  return sh;
+}
+
+function getToken_(key) {
+  const provider = TOKEN_PROVIDER[key];
+  const viaOauth = provider ? getOauthToken_(provider) : null;   // OAuth приоритетнее ручного токена
+  if (viaOauth) return viaOauth;
+  const t = PropertiesService.getScriptProperties().getProperty(key);
+  if (!t) throw new Error('Не задан ' + TOKEN_KEYS[key] + '. Меню «📊 Коннектор» → «Вход через OAuth» или «Ввести токены доступа».');
+  return t;
+}
+
+function fetchJson_(url, options) {
+  const opt = Object.assign({ muteHttpExceptions: true }, options || {});
+  for (let attempt = 0; attempt < 4; attempt++) {
+    checkTime_();
+    const resp = UrlFetchApp.fetch(url, opt);
+    const code = resp.getResponseCode();
+    const text = resp.getContentText();
+    let json = null;
+    try { json = JSON.parse(text); } catch (ignore) {}
+    const metaCode = json && json.error && typeof json.error === 'object' ? json.error.code : undefined;
+    const retry = code === 429 || code >= 500 ||
+      (metaCode !== undefined && META_RETRY_CODES.indexOf(metaCode) >= 0) ||   // Meta: лимит как HTTP 400
+      (json && json.code === 40100);                                          // TikTok: лимит как HTTP 200
+    if (retry) { Utilities.sleep(2000 * Math.pow(2, attempt)); continue; }
+    if (!json) throw new Error('HTTP ' + code + ': ' + text.slice(0, 300));
+    if (code >= 400) throw new Error('HTTP ' + code + ': ' + errorText_(json, text));
+    return json;
+  }
+  throw new Error('Сервис перегружен или недоступен (несколько повторов подряд). Попробуйте позже.');
+}
+
+function errorText_(json, text) {
+  if (json.error) {
+    if (typeof json.error === 'string') return json.error;
+    return json.error.error_user_msg || json.error.message || JSON.stringify(json.error).slice(0, 300);
+  }
+  if (json.errors && json.errors.length) return json.errors.map(e => e.message).join('; ');
+  return json.message || text.slice(0, 300);
+}
+
+/**
+ * Запись выгрузки в лист.
+ *  - Есть колонка даты (date / date_start / stat_time_day / segments.date) → история накапливается:
+ *    строки за период [from..to] заменяются, всё остальное остаётся. Режим можно задать явно в «Доп. параметрах»:
+ *    mode=upsert или mode=replace (полная перезапись, как в v2.0).
+ *  - Новые колонки (например, actions:purchase появились в Meta) дописываются справа, старые данные сохраняются.
+ *  - Пустой ответ API не стирает накопленное. Лист не очищается до записи: при сбое старые данные остаются.
+ * @return {'OK'|'EMPTY'}
+ */
+function writeTable_(name, table, range, cfg) {
+  checkTime_();
+  const ss = SpreadsheetApp.getActive();
+  if (name === CONFIG_SHEET) throw new Error('Нельзя писать данные в лист настроек');
+  const sh = ss.getSheetByName(name) || ss.insertSheet(name);
+  const tz = ss.getSpreadsheetTimeZone();
+  const mode = (cfg && cfg.mode) || '';
+
+  let headers = table.headers.slice();
+  const fresh = table.rows.map(r => headers.map((_, i) => (r[i] === undefined || r[i] === null) ? '' : r[i]));
+  const oldRows = sh.getLastRow(), oldCols = sh.getLastColumn();
+  const hasData = oldRows > 0 && oldCols > 0;
+  if (!fresh.length && hasData) return 'EMPTY';
+
+  const dateName = headers.filter(h => DATE_HEADER.test(String(h)))[0];
+  const dailyMeta = cfg && cfg.source === 'META' && cfg.extra && cfg.extra.time_increment &&
+    String(cfg.extra.time_increment) !== '1';   // не посуточная разбивка — даты не уникальны
+  const upsert = mode !== 'replace' && !!dateName && !dailyMeta;
+  if (mode === 'upsert' && !upsert) throw new Error('mode=upsert: в отчёте нет колонки даты');
+
+  let data = fresh;
+  if (upsert && hasData) {
+    const existing = sh.getRange(1, 1, oldRows, oldCols).getValues();
+    const oldHeaders = existing[0].map(String);
+    const oldDateIdx = oldHeaders.indexOf(dateName);
+    if (oldDateIdx < 0) {
+      throw new Error('На листе «' + name + '» нет колонки «' + dateName + '» — это не выгрузка коннектора. ' +
+        'Укажите mode=replace один раз, чтобы перезаписать лист.');
+    }
+    // объединяем заголовки: порядок старых колонок сохраняется, новые дописываются справа
+    const merged = oldHeaders.slice();
+    headers.forEach(h => { if (merged.indexOf(h) < 0) merged.push(h); });
+    const kept = [];
+    for (let i = 1; i < existing.length; i++) {
+      const row = existing[i];
+      const d = cellDate_(row[oldDateIdx], tz);
+      if (!d) continue;                              // пустые строки пропускаем
+      if (d >= range.from && d <= range.to) continue; // этот день будет заменён свежими данными
+      const out = merged.map((_, j) => (j < row.length && row[j] !== undefined) ? row[j] : '');
+      out[oldDateIdx] = d;
+      kept.push(out);
+    }
+    const map = merged.map(h => headers.indexOf(h));
+    data = kept.concat(fresh.map(r => map.map(i => i < 0 ? '' : r[i])));
+    headers = merged;
+  }
+  if (upsert) {
+    const di = headers.indexOf(dateName);
+    data = data.map((r, i) => ({ r: r, i: i })).sort((x, y) => {
+      const a = String(x.r[di]), b = String(y.r[di]);
+      return a < b ? -1 : a > b ? 1 : x.i - y.i;
+    }).map(o => o.r);
+  }
+
+  const width = headers.length, total = data.length + 1;
+  if (total * Math.max(width, oldCols) > 9500000) throw new Error('Лист упрётся в лимит 10 млн ячеек — сузьте период/разбивки или используйте mode=replace.');
+  if (sh.getMaxRows() < total) sh.insertRowsAfter(sh.getMaxRows(), total - sh.getMaxRows());
+  if (sh.getMaxColumns() < width) sh.insertColumnsAfter(sh.getMaxColumns(), width - sh.getMaxColumns());
+
+  const idCol = headers.map(h => isIdField_(h));
+  idCol.forEach((isId, i) => { if (isId) sh.getRange(1, i + 1, total, 1).setNumberFormat('@'); });
+
+  sh.getRange(1, 1, 1, width).setValues([headers]);
+  const CHUNK = 20000;
+  for (let s0 = 0; s0 < data.length; s0 += CHUNK) {
+    const chunk = data.slice(s0, s0 + CHUNK).map(r => r.map((v, i) => idCol[i] ? v : safeCell_(v)));
+    sh.getRange(2 + s0, 1, chunk.length, width).setValues(chunk);
+  }
+  // хвост от прежней, более длинной выгрузки
+  if (oldRows > total) sh.getRange(total + 1, 1, oldRows - total, Math.max(oldCols, width)).clearContent();
+  if (oldCols > width) sh.getRange(1, width + 1, Math.max(total, oldRows), oldCols - width).clearContent();
+
+  if (upsert && data.length) sh.getRange(2, headers.indexOf(dateName) + 1, data.length, 1).setNumberFormat('yyyy-mm-dd');
+  sh.getRange(1, 1, 1, width).setFontWeight('bold').setBackground('#f3f4f6');
+  sh.setFrozenRows(1);
+
+  if (PROTECT_DATA_SHEETS && sh.getProtections(SpreadsheetApp.ProtectionType.SHEET).length === 0) {
+    const p = sh.protect();
+    p.setDescription('Сырые данные коннектора. Формулы и дашборды — на отдельных листах.');
+    p.setWarningOnly(true);
+  }
+  return 'OK';
+}
+
+/** Дата ячейки в формате yyyy-MM-dd (Sheets возвращает Date для строк вида 2026-01-31). */
+function cellDate_(v, tz) {
+  if (Object.prototype.toString.call(v) === '[object Date]') return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  return String(v === null || v === undefined ? '' : v).slice(0, 10);
+}
+
+/**
+ * Защита от формул: значение из API (название кампании, поисковый запрос), начинающееся с = + @ или -буква,
+ * Sheets трактует как формулу. Ведущий апостроф делает его обычным текстом. Длинные числовые строки
+ * (≥16 цифр) тоже экранируются — иначе Sheets обрежет точность.
+ */
+function safeCell_(v) {
+  if (typeof v !== 'string') return v;
+  if (/^[=+@]/.test(v) || /^-(?![\d.])/.test(v) || /^\d{16,}$/.test(v)) return "'" + v;
+  return v;
+}
+
+function recordsToTable_(objs, preferred) {
+  const headers = [];
+  const seen = {};
+  const add = k => { if (!seen[k]) { seen[k] = true; headers.push(k); } };
+  const present = {};
+  objs.forEach(o => Object.keys(o).forEach(k => { present[k] = true; }));
+  (preferred || []).forEach(k => { if (present[k] || !objs.length) add(k); });
+  objs.forEach(o => Object.keys(o).forEach(add));
+  const rows = objs.map(o => headers.map(h => normalize_(h, o[h])));
+  return { headers: headers, rows: rows };
+}
+
+function isIdField_(h) {
+  return /(^id$|_id$|\.id$|Id$|ID$|advertiser_ids?$)/.test(String(h));
+}
+
+function normalize_(header, v) {
+  if (typeof v !== 'string' || isIdField_(header)) return v;
+  if (v.length < 16 && /^-?\d+(\.\d+)?(e[-+]?\d+)?$/i.test(v)) return Number(v);
+  return v;
+}
+
+function resolvePeriod_(p) {
+  const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
+  const todayStr = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+  const parts = todayStr.split('-').map(Number);
+  const y = parts[0], m = parts[1], d = parts[2];
+  const base = Date.UTC(y, m - 1, d);
+  const iso = ms => new Date(ms).toISOString().slice(0, 10);
+  const daysAgo = n => iso(base - n * 864e5);
+  const P = (p || 'LAST_30_DAYS').toUpperCase().replace(/\s+/g, '');
+
+  let mm, out;
+  if (P === 'TODAY') out = { from: daysAgo(0), to: daysAgo(0) };
+  else if (P === 'YESTERDAY') out = { from: daysAgo(1), to: daysAgo(1) };
+  else if ((mm = P.match(/^LAST_(\d+)_DAYS$/)) && Number(mm[1]) > 0) out = { from: daysAgo(Number(mm[1])), to: daysAgo(1) };
+  else if (P === 'THIS_MONTH') out = { from: iso(Date.UTC(y, m - 1, 1)), to: daysAgo(0) };
+  else if (P === 'LAST_MONTH') out = { from: iso(Date.UTC(y, m - 2, 1)), to: iso(Date.UTC(y, m - 1, 0)) };
+  else if (P === 'THIS_YEAR') out = { from: iso(Date.UTC(y, 0, 1)), to: daysAgo(0) };
+  else if ((mm = P.match(/^(\d{4}-\d{2}-\d{2}):(\d{4}-\d{2}-\d{2})?$/))) out = { from: mm[1], to: mm[2] || daysAgo(1) };
+  else throw new Error('Не понял период «' + p + '». Примеры: LAST_30_DAYS, LAST_MONTH, 2026-01-01:2026-01-31, 2026-01-01:');
+  if (out.from > out.to) throw new Error('Начало периода позже конца: ' + out.from + ' → ' + out.to);
+  return out;
+}
+
+function splitRange_(from, to, maxDays) {
+  const out = [];
+  let start = Date.parse(from + 'T00:00:00Z');
+  const end = Date.parse(to + 'T00:00:00Z');
+  while (start <= end) {
+    const chunkEnd = Math.min(start + (maxDays - 1) * 864e5, end);
+    out.push([new Date(start).toISOString().slice(0, 10), new Date(chunkEnd).toISOString().slice(0, 10)]);
+    start = chunkEnd + 864e5;
+  }
+  return out;
+}
+
+function splitList_(s) {
+  return String(s || '').split(/[,\n]/).map(x => x.trim()).filter(Boolean);
+}
+
+function parseExtra_(s) {
+  const out = {};
+  String(s || '').split(/[;\n]/).forEach(pair => {
+    const i = pair.indexOf('=');
+    if (i > 0) out[pair.slice(0, i).trim()] = pair.slice(i + 1).trim();
+  });
+  return out;
+}
+
+function qs_(o) {
+  return Object.keys(o)
+    .filter(k => o[k] !== undefined && o[k] !== null && o[k] !== '')
+    .map(k => encodeURIComponent(k) + '=' + encodeURIComponent(o[k]))
+    .join('&');
+}
+
+function uniq_(arr) {
+  return arr.filter((x, i) => arr.indexOf(x) === i);
+}
+
+function lowerKeys_(o) {
+  const out = {};
+  Object.keys(o || {}).forEach(k => { out[k.toLowerCase()] = o[k]; });
+  return out;
+}
+
+function ymd_(s) {
+  return /^\d{8}$/.test(s) ? s.slice(0, 4) + '-' + s.slice(4, 6) + '-' + s.slice(6, 8) : s;
+}
+
+function toast_(msg) {
+  try { SpreadsheetApp.getActive().toast(msg, 'Коннектор', 8); } catch (e) { console.log(msg); }
+}

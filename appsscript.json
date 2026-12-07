@@ -1,0 +1,31 @@
+{
+  "timeZone": "Asia/Almaty",
+  "dependencies": {
+    "enabledAdvancedServices": [
+      {
+        "userSymbol": "AnalyticsData",
+        "serviceId": "analyticsdata",
+        "version": "v1beta"
+      }
+    ]
+  },
+  "exceptionLogging": "STACKDRIVER",
+  "runtimeVersion": "V8",
+  "oauthScopes": [
+    "https://www.googleapis.com/auth/spreadsheets.currentonly",
+    "https://www.googleapis.com/auth/script.container.ui",
+    "https://www.googleapis.com/auth/script.external_request",
+    "https://www.googleapis.com/auth/script.scriptapp",
+    "https://www.googleapis.com/auth/analytics.readonly",
+    "https://www.googleapis.com/auth/webmasters.readonly"
+  ],
+  "urlFetchWhitelist": [
+    "https://graph.facebook.com/",
+    "https://business-api.tiktok.com/",
+    "https://api.direct.yandex.com/",
+    "https://api-metrika.yandex.net/",
+    "https://oauth.yandex.ru/",
+    "https://searchconsole.googleapis.com/",
+    "https://api.telegram.org/"
+  ]
+}

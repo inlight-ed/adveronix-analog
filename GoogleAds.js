@@ -1,0 +1,199 @@
+/**
+ * Выгрузка Google Ads в Google Таблицу — бесплатно, через встроенные «Скрипты Google Ads». v2.1
+ * v2.1: история накапливается. В запросе вместо периода пишите {DATES}, а `days` задаёт, сколько последних дней
+ * перезагружать при каждом запуске; остальная история на листе сохраняется. Запрос без {DATES} работает как раньше (перезапись).
+ * Куда вставлять: Google Ads → Инструменты → Массовые действия → Скрипты → «+».
+ * Затем «Авторизовать», «Просмотр» (тест) и задать «Частоту» — например, ежедневно в 6:00.
+ * Работает в обычном аккаунте и в MCC (для MCC перечислите аккаунты в ACCOUNT_IDS).
+ * Для очень большого MCC замените последовательный select на AdsManagerApp.executeInParallel.
+ */
+
+// ===== НАСТРОЙКИ =====
+const SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/ВАШ_ID_ТАБЛИЦЫ/edit';
+const ACCOUNT_IDS = [];   // для MCC: ['123-456-7890', '987-654-3210']; для обычного — пусто
+
+const REPORTS = [
+  {
+    sheet: 'Google Ads',
+    query:
+      'SELECT segments.date, campaign.id, campaign.name, campaign.advertising_channel_type, ' +
+      'metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.ctr, metrics.average_cpc, ' +
+      'metrics.conversions, metrics.conversions_value ' +
+      'FROM campaign ' +
+      'WHERE {DATES}',
+    days: 30   // перезагружать последние 30 дней (по вчера включительно)
+  }
+  // {
+  //   sheet: 'Google Ads — запросы',
+  //   query: 'SELECT segments.date, campaign.name, search_term_view.search_term, metrics.impressions, ' +
+  //          'metrics.clicks, metrics.cost_micros, metrics.conversions FROM search_term_view ' +
+  //          'WHERE {DATES}',
+  //   days: 7
+  // }
+];
+
+// ===== КОД =====
+const MONEY_IN_MICROS = [
+  'metrics.average_cpc', 'metrics.average_cpm', 'metrics.average_cpv', 'metrics.average_cpe',
+  'metrics.average_cost', 'metrics.cost_per_conversion', 'metrics.cost_per_all_conversions'
+];
+
+function main() {
+  const ss = SpreadsheetApp.openByUrl(SPREADSHEET_URL);
+  const multi = ACCOUNT_IDS.length > 0 && typeof AdsManagerApp !== 'undefined';
+  const started = Date.now();
+
+  REPORTS.forEach(function (rep) {
+    try {
+      const range = rep.query.indexOf('{DATES}') >= 0 ? dateRange_(ss, rep.days || 30) : null;
+      const query = range
+        ? rep.query.replace('{DATES}', "segments.date BETWEEN '" + range.from + "' AND '" + range.to + "'")
+        : rep.query;
+      const fields = parseSelect_(query);
+      const headers = (multi ? ['account'] : []).concat(fields.map(function (f) {
+        return f.replace(/_micros$/, '');
+      }));
+      const rows = [];
+
+      if (multi) {
+        const it = AdsManagerApp.accounts().withIds(ACCOUNT_IDS).get();
+        while (it.hasNext()) {
+          const acc = it.next();
+          AdsManagerApp.select(acc);
+          collect_(query, fields, rows, acc.getName() + ' (' + acc.getCustomerId() + ')');
+        }
+      } else {
+        collect_(query, fields, rows, null);
+      }
+
+      const res = write_(ss, rep.sheet, headers, rows, range);
+      Logger.log(rep.sheet + ': ' + rows.length + ' строк' + (res === 'EMPTY' ? ' (данных нет — лист не менялся)' : ''));
+    } catch (e) {
+      // ошибка одного отчёта не валит остальные
+      Logger.log('ОШИБКА [' + rep.sheet + ']: ' + e.message);
+    }
+  });
+
+  Logger.log('Готово за ' + Math.round((Date.now() - started) / 1000) + ' сек.');
+}
+
+function parseSelect_(q) {
+  const m = q.match(/select([\s\S]+?)\sfrom\s/i);
+  if (!m) throw new Error('Не найден SELECT … FROM в запросе: ' + q);
+  return m[1].split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+}
+
+function camel_(s) {
+  return s.replace(/_([a-z0-9])/g, function (_, c) { return c.toUpperCase(); });
+}
+
+function getPath_(row, field) {
+  return field.split('.').reduce(function (o, k) {
+    return (o === null || o === undefined) ? undefined : o[camel_(k)];
+  }, row);
+}
+
+function isId_(f) {
+  return /(^|\.)id$|_id$/.test(f);
+}
+
+function collect_(query, fields, rows, accountName) {
+  const it = AdsApp.search(query);
+  while (it.hasNext()) {
+    const r = it.next();
+    const vals = fields.map(function (f) {
+      let v = getPath_(r, f);
+      if (v === undefined || v === null) return '';
+      if (/micros$/.test(f) || MONEY_IN_MICROS.indexOf(f) >= 0) return Number(v) / 1e6;
+      if (typeof v === 'object') return JSON.stringify(v);
+      if (!isId_(f) && typeof v === 'string' && v.length < 16 && /^-?\d+(\.\d+)?$/.test(v)) return Number(v);
+      return v;
+    });
+    rows.push(accountName !== null ? [accountName].concat(vals) : vals);
+  }
+}
+
+/** Период [вчера − (days−1) … вчера] по часовому поясу таблицы. */
+function dateRange_(ss, days) {
+  const today = Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'yyyy-MM-dd').split('-').map(Number);
+  const base = Date.UTC(today[0], today[1] - 1, today[2]);
+  const iso = function (ms) { return new Date(ms).toISOString().slice(0, 10); };
+  return { from: iso(base - days * 864e5), to: iso(base - 864e5) };
+}
+
+function cellDate_(v, tz) {
+  if (Object.prototype.toString.call(v) === '[object Date]') return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  return String(v === null || v === undefined ? '' : v).slice(0, 10);
+}
+
+/** Значение, начинающееся с = + @ или -буква, Sheets считает формулой; апостроф делает его текстом. */
+function safeCell_(v) {
+  if (typeof v !== 'string') return v;
+  if (/^[=+@]/.test(v) || /^-(?![\d.])/.test(v) || /^\d{16,}$/.test(v)) return "'" + v;
+  return v;
+}
+
+/**
+ * Запись в лист. Если задан период (range) и в отчёте есть колонка segments.date — строки за период заменяются,
+ * остальная история остаётся. Пустой ответ не стирает лист; лист не очищается до записи.
+ * @return {'OK'|'EMPTY'}
+ */
+function write_(ss, name, headers, rows, range) {
+  const sh = ss.getSheetByName(name) || ss.insertSheet(name);
+  const tz = ss.getSpreadsheetTimeZone();
+  const oldRows = sh.getLastRow(), oldCols = sh.getLastColumn();
+  const hasData = oldRows > 0 && oldCols > 0;
+  if (!rows.length && hasData) return 'EMPTY';
+
+  const dateName = 'segments.date';
+  const upsert = !!range && headers.indexOf(dateName) >= 0;
+  let hdr = headers.slice();
+  let data = rows.map(function (r) { return hdr.map(function (_, i) { return r[i] === undefined || r[i] === null ? '' : r[i]; }); });
+
+  if (upsert && hasData) {
+    const existing = sh.getRange(1, 1, oldRows, oldCols).getValues();
+    const oldHeaders = existing[0].map(String);
+    const di = oldHeaders.indexOf(dateName);
+    if (di < 0) throw new Error('На листе «' + name + '» нет колонки ' + dateName + ' — это не выгрузка скрипта. Уберите {DATES} из запроса или очистите лист.');
+    const merged = oldHeaders.slice();
+    hdr.forEach(function (h) { if (merged.indexOf(h) < 0) merged.push(h); });
+    const kept = [];
+    for (let i = 1; i < existing.length; i++) {
+      const row = existing[i];
+      const d = cellDate_(row[di], tz);
+      if (!d || (d >= range.from && d <= range.to)) continue;
+      const out = merged.map(function (_, j) { return j < row.length && row[j] !== undefined ? row[j] : ''; });
+      out[di] = d;
+      kept.push(out);
+    }
+    const map = merged.map(function (h) { return hdr.indexOf(h); });
+    data = kept.concat(data.map(function (r) { return map.map(function (i) { return i < 0 ? '' : r[i]; }); }));
+    hdr = merged;
+  }
+  if (upsert) {
+    const di2 = hdr.indexOf(dateName);
+    data = data.map(function (r, i) { return { r: r, i: i }; }).sort(function (x, y) {
+      const a = String(x.r[di2]), b = String(y.r[di2]);
+      return a < b ? -1 : a > b ? 1 : x.i - y.i;
+    }).map(function (o) { return o.r; });
+  }
+
+  const width = hdr.length, total = data.length + 1;
+  if (sh.getMaxRows() < total) sh.insertRowsAfter(sh.getMaxRows(), total - sh.getMaxRows());
+  if (sh.getMaxColumns() < width) sh.insertColumnsAfter(sh.getMaxColumns(), width - sh.getMaxColumns());
+  const idCol = hdr.map(isId_);
+  idCol.forEach(function (isId, i) { if (isId) sh.getRange(1, i + 1, total, 1).setNumberFormat('@'); });
+
+  sh.getRange(1, 1, 1, width).setValues([hdr]);
+  const CHUNK = 20000;
+  for (let s0 = 0; s0 < data.length; s0 += CHUNK) {
+    const chunk = data.slice(s0, s0 + CHUNK).map(function (r) { return r.map(function (v, i) { return idCol[i] ? v : safeCell_(v); }); });
+    sh.getRange(2 + s0, 1, chunk.length, width).setValues(chunk);
+  }
+  if (oldRows > total) sh.getRange(total + 1, 1, oldRows - total, Math.max(oldCols, width)).clearContent();
+  if (oldCols > width) sh.getRange(1, width + 1, Math.max(total, oldRows), oldCols - width).clearContent();
+  if (upsert && data.length) sh.getRange(2, hdr.indexOf(dateName) + 1, data.length, 1).setNumberFormat('yyyy-mm-dd');
+  sh.getRange(1, 1, 1, width).setFontWeight('bold').setBackground('#f3f4f6');
+  sh.setFrozenRows(1);
+  return 'OK';
+}

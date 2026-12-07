@@ -1,0 +1,415 @@
+// node tests/run.test.js — проверка Code.gs и GoogleAds.js с заглушками сервисов Google
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const crypto = require('crypto');
+const assert = require('assert');
+
+const ROOT = path.join(__dirname, '..');
+const json = (v) => JSON.stringify(v);
+const isDate = (v) => Object.prototype.toString.call(v) === '[object Date]';
+
+// ---------- фейковый Sheets ----------
+class Sheet {
+  constructor(name) { this.name = name; this.data = []; this.maxR = 1000; this.maxC = 26; this.fmt = {}; this.protections = []; }
+  _cell(r, c) { return (this.data[r - 1] || [])[c - 1]; }
+  getLastRow() { let n = 0; this.data.forEach((row, i) => { if (row && row.some((v) => v !== '' && v !== undefined)) n = i + 1; }); return n; }
+  getLastColumn() { let n = 0; this.data.forEach((row) => (row || []).forEach((v, j) => { if (v !== '' && v !== undefined) n = Math.max(n, j + 1); })); return n; }
+  getMaxRows() { return this.maxR; } getMaxColumns() { return this.maxC; }
+  insertRowsAfter(_, n) { this.maxR += n; } insertColumnsAfter(_, n) { this.maxC += n; }
+  setFrozenRows() {}
+  getProtections() { return this.protections; }
+  protect() { const p = { setDescription() { return p; }, setWarningOnly() { return p; } }; this.protections.push(p); return p; }
+  getRange(r, c, nr = 1, nc = 1) {
+    const sh = this;
+    let self;
+    const rg = {
+      getValues() { const out = []; for (let i = 0; i < nr; i++) { const row = []; for (let j = 0; j < nc; j++) { const v = sh._cell(r + i, c + j); row.push(v === undefined ? '' : v); } out.push(row); } return out; },
+      setValues(vals) {
+        vals.forEach((row, i) => {
+          const t = (sh.data[r - 1 + i] = sh.data[r - 1 + i] || []);
+          row.forEach((v, j) => {
+            const textCol = sh.fmt[c + j] === '@';
+            // эмуляция ввода пользователем: в текстовой колонке значение остаётся строкой как есть,
+            // иначе 'YYYY-MM-DD' → Date, ведущий апостроф → скрытый маркер текста
+            if (!textCol && typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) v = new Date(v + 'T00:00:00Z');
+            else if (!textCol && typeof v === 'string' && v[0] === "'") v = v.slice(1);
+            t[c - 1 + j] = v;
+          });
+        });
+        return self;
+      },
+      setValue(v) { return rg.setValues(Array.from({ length: nr }, () => Array(nc).fill(v))); },
+      clearContent() { for (let i = 0; i < nr; i++) for (let j = 0; j < nc; j++) if (sh.data[r - 1 + i]) sh.data[r - 1 + i][c - 1 + j] = ''; return self; },
+      setNumberFormat(f) { for (let j = 0; j < nc; j++) sh.fmt[c + j] = f; return self; }
+    };
+    const proxy = new Proxy(rg, { get: (t, k) => (k in t ? t[k] : () => proxy) });
+    self = proxy;
+    return proxy;
+  }
+}
+
+function makeEnv(extraGlobals = {}) {
+  const props = { script: {}, user: {}, doc: {} };
+  const mkProps = (store) => ({
+    getProperty: (k) => (k in store ? store[k] : null),
+    setProperty: (k, v) => { store[k] = String(v); },
+    deleteProperty: (k) => { delete store[k]; },
+    getProperties: () => Object.assign({}, store),
+    getKeys: () => Object.keys(store)
+  });
+  const sheets = {};
+  const ui = { prompts: [], alerts: [], dialogs: [] };
+  const ss = {
+    getSpreadsheetTimeZone: () => 'UTC',
+    getSheetByName: (n) => sheets[n] || null,
+    insertSheet: (n) => (sheets[n] = new Sheet(n)),
+    getUrl: () => 'https://sheet.example/1'
+  };
+  const env = {
+    sheets, props, ui, routes: [], fetchLog: [], triggers: [], stateTokens: [], console,
+    Utilities: {
+      formatDate: (d, tz, fmt) => d.toISOString().slice(0, 10),
+      sleep: () => {}, getUuid: () => crypto.randomUUID(),
+      DigestAlgorithm: { SHA_256: 'sha256' }, Charset: { UTF_8: 'utf8' },
+      computeDigest: (alg, str) => Array.from(crypto.createHash(alg).update(str, 'utf8').digest()).map((b) => (b > 127 ? b - 256 : b))
+    },
+    PropertiesService: { getScriptProperties: () => mkProps(props.script), getUserProperties: () => mkProps(props.user) },
+    SpreadsheetApp: {
+      getActive: () => Object.assign(ss, { toast() {} }),
+      ProtectionType: { SHEET: 'SHEET' },
+      flush() {},
+      getUi: () => ({
+        prompt: (title, text) => { ui.prompts.push({ title, text }); const a = ui.answers.shift(); return { getSelectedButton: () => (a === null ? 'CANCEL' : 'OK'), getResponseText: () => a || '' }; },
+        alert: (t) => { ui.alerts.push(t); return 'YES'; },
+        showModalDialog: (html, title) => ui.dialogs.push({ html: html.content, title }),
+        ButtonSet: { OK_CANCEL: 1, YES_NO: 2 }, Button: { OK: 'OK', YES: 'YES' }
+      })
+    },
+    HtmlService: { createHtmlOutput: (content) => ({ content, setWidth() { return this; }, setHeight() { return this; } }) },
+    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
+    ScriptApp: {
+      getScriptId: () => 'SCRIPT123',
+      getProjectTriggers: () => env.triggers.slice(),
+      deleteTrigger: (t) => { env.triggers = env.triggers.filter((x) => x !== t); },
+      newTrigger: (fn) => { const t = { getHandlerFunction: () => fn }; const b = { timeBased: () => b, after: () => b, everyDays: () => b, atHour: () => b, create: () => { env.triggers.push(t); return t; } }; return b; },
+      newStateToken: () => {
+        const st = { args: {} };
+        const b = { withMethod: (m) => { st.method = m; return b; }, withArgument: (k, v) => { st.args[k] = v; return b; }, withTimeout: (t) => { st.timeout = t; return b; },
+          createToken: () => { env.stateTokens.push(st); return 'STATE_' + env.stateTokens.length; } };
+        return b;
+      }
+    },
+    UrlFetchApp: {
+      fetch(url, opts) {
+        env.fetchLog.push({ url, opts: opts || {} });
+        for (const r of env.routes) {
+          if (r.match(url, opts || {})) {
+            const res = typeof r.reply === 'function' ? r.reply(url, opts || {}) : r.reply;
+            return { getResponseCode: () => res.code || 200, getContentText: () => (typeof res.body === 'string' ? res.body : json(res.body)), getHeaders: () => res.headers || {} };
+          }
+        }
+        throw new Error('нет маршрута для ' + url);
+      }
+    },
+    AnalyticsData: undefined
+  };
+  ui.answers = [];
+  Object.assign(env, extraGlobals);
+  const ctx = vm.createContext(env);
+  env.load = (file) => vm.runInContext(fs.readFileSync(path.join(ROOT, file), 'utf8'), ctx, { filename: file });
+  env.run = (code) => vm.runInContext(code, ctx);
+  return env;
+}
+
+let passed = 0;
+function test(name, fn) {
+  try { fn(); passed++; console.log('  ok  ' + name); }
+  catch (e) { console.error('FAIL  ' + name + '\n      ' + (e.stack || e)); process.exitCode = 1; }
+}
+const iso = (offset) => { const d = new Date(); d.setUTCDate(d.getUTCDate() + offset); return d.toISOString().slice(0, 10); };
+const dayRows = (fromIso, toIso, mult) => {
+  const rows = []; for (let d = fromIso; d <= toIso; d = new Date(Date.parse(d + 'T00:00:00Z') + 864e5).toISOString().slice(0, 10)) rows.push([d, 'organic', String((Number(d.slice(8)) || 1) * mult)]);
+  return rows;
+};
+
+function ga4Env() {
+  const env = makeEnv();
+  env.AnalyticsData = { Properties: { runReport: (req) => ({ rowCount: 1e9, rows: [] }) } };
+  env.load('Code.gs');
+  // ручной конфиг: лист «Отчёты» с одной включённой строкой GA4
+  const cfg = env.sheets['Отчёты'] = new Sheet('Отчёты');
+  cfg.data[0] = ['Вкл', 'Источник', 'ID', 'Лист', 'Период', 'Уровень', 'Разбивки', 'Метрики', 'Доп', 'Статус', 'Обновлено', 'Строк'];
+  return { env, cfg };
+}
+function setGa4(env, mult) {
+  env.AnalyticsData.Properties.runReport = (req) => {
+    const rows = dayRows(req.dateRanges[0].startDate.replace(/-/g, '-'), req.dateRanges[0].endDate, mult).map((r) => ({
+      dimensionValues: [{ value: r[0].replace(/-/g, '') }, { value: r[1] }], metricValues: [{ value: r[2] }] }));
+    return { rows, rowCount: rows.length };
+  };
+}
+
+// ---------- история ----------
+test('История: второй прогон заменяет только свой период, остальное сохраняется', () => {
+  const { env, cfg } = ga4Env();
+  cfg.data[1] = [true, 'GA4', '123456', 'GA4', 'LAST_5_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', ''];
+  setGa4(env, 1);
+  env.run('refreshAll()');
+  const sh = env.sheets.GA4;
+  assert.strictEqual(sh.getLastRow(), 6); // заголовок + 5 дней
+  assert.ok(/OK/.test(cfg.data[1][9]));
+  // позже: период сдвинулся на 2 дня вперёд (имитируем: меняем период и значения)
+  cfg.data[1][4] = 'LAST_2_DAYS';
+  setGa4(env, 100);
+  env.run('refreshAll()');
+  const rows = sh.data.slice(1).map((r) => [isDate(r[0]) ? r[0].toISOString().slice(0, 10) : r[0], r[2]]);
+  assert.strictEqual(rows.length, 5);                               // ничего не потеряли
+  const d1 = iso(-1), d2 = iso(-2), d5 = iso(-5);
+  const val = (d) => rows.find((r) => r[0] === d)[1];
+  assert.strictEqual(val(d1), Number(d1.slice(8)) * 100);         // свежие дни заменены
+  assert.strictEqual(val(d2), Number(d2.slice(8)) * 100);
+  assert.strictEqual(val(d5), Number(d5.slice(8)) * 1);           // старый день остался прежним
+  assert.deepStrictEqual(rows.map((r) => r[0]), rows.map((r) => r[0]).slice().sort()); // порядок по дате
+});
+
+test('mode=replace возвращает полную перезапись; служебный mode не уходит в API', () => {
+  const { env, cfg } = ga4Env();
+  cfg.data[1] = [true, 'GA4', '123456', 'GA4', 'LAST_5_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', ''];
+  setGa4(env, 1); env.run('refreshAll()');
+  cfg.data[1][4] = 'LAST_2_DAYS'; cfg.data[1][8] = 'mode=replace'; setGa4(env, 1);
+  env.run('refreshAll()');
+  assert.strictEqual(env.sheets.GA4.getLastRow(), 3);              // остались только 2 дня
+  const parsed = env.run(`parseRow_(['', 'META', 'act_1', 'M', 'LAST_7_DAYS', 'campaign', '', 'impressions', 'mode=replace; limit=10'])`);
+  assert.deepStrictEqual(JSON.parse(json(parsed.extra)), { limit: '10' });
+  assert.strictEqual(parsed.mode, 'replace');
+  assert.throws(() => env.run(`parseRow_(['', 'META', 'act_1', 'M', 'LAST_7_DAYS', '', '', '', 'mode=oops'])`), /mode=oops/);
+});
+
+test('Новые колонки дописываются справа без потери старых данных (Meta actions:*)', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const cfg = { source: 'META', mode: '', extra: {} };
+  env.run(`writeTable_('M', {headers:['date_start','impressions'], rows:[['2026-10-01',10],['2026-10-02',20]]}, {from:'2026-10-01',to:'2026-10-02'}, ${json(cfg)})`);
+  env.run(`writeTable_('M', {headers:['date_start','impressions','actions:purchase'], rows:[['2026-10-02',25,3],['2026-10-03',30,4]]}, {from:'2026-10-02',to:'2026-10-03'}, ${json(cfg)})`);
+  const d = env.sheets.M.data;
+  assert.deepStrictEqual(d[0], ['date_start', 'impressions', 'actions:purchase']);
+  const body = d.slice(1).map((r) => [isDate(r[0]) ? r[0].toISOString().slice(0, 10) : r[0], r[1], r[2]]);
+  assert.deepStrictEqual(body, [['2026-10-01', 10, ''], ['2026-10-02', 25, 3], ['2026-10-03', 30, 4]]);
+});
+
+test('Пустой ответ не стирает данные; сбой записи не оставляет пустой лист; без даты — перезапись', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.run(`writeTable_('T', {headers:['date','x'], rows:[['2026-10-01',1]]}, {from:'2026-10-01',to:'2026-10-01'}, {mode:''})`);
+  assert.strictEqual(env.run(`writeTable_('T', {headers:['date','x'], rows:[]}, {from:'2026-10-01',to:'2026-10-01'}, {mode:''})`), 'EMPTY');
+  assert.strictEqual(env.sheets.T.getLastRow(), 2);
+  env.run(`writeTable_('N', {headers:['k','v'], rows:[['a',1],['b',2],['c',3]]}, {from:'x',to:'y'}, {mode:''})`);
+  env.run(`writeTable_('N', {headers:['k','v'], rows:[['z',9]]}, {from:'x',to:'y'}, {mode:''})`);
+  assert.strictEqual(env.sheets.N.getLastRow(), 2);                 // хвост старой выгрузки очищен
+  assert.throws(() => env.run(`writeTable_('N', {headers:['k','v'], rows:[['z',9]]}, {from:'x',to:'y'}, {mode:'upsert'})`), /нет колонки даты/);
+  // чужой лист без колонки даты в режиме накопления — понятная ошибка, данные целы
+  env.sheets.Foreign = new Sheet('Foreign'); env.sheets.Foreign.data = [['a', 'b'], [1, 2]];
+  assert.throws(() => env.run(`writeTable_('Foreign', {headers:['date','x'], rows:[['2026-10-01',1]]}, {from:'2026-10-01',to:'2026-10-01'}, {mode:''})`), /не выгрузка коннектора/);
+  assert.deepStrictEqual(env.sheets.Foreign.data, [['a', 'b'], [1, 2]]);
+});
+
+test('Защита от формул: = + @ -текст экранируются; ID-колонки — текст без апострофа', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.run(`writeTable_('S', {headers:['date','campaign_id','campaign_name','clicks'], rows:[
+    ['2026-10-01','123456789012345678','=HYPERLINK("http://x")',1], ['2026-10-01','2','+7 акция',2], ['2026-10-01','3','-abc',3], ['2026-10-01','4','-5',4]]}, {from:'2026-10-01',to:'2026-10-01'}, {mode:''})`);
+  const r = env.sheets.S.data;
+  assert.strictEqual(r[1][1], '123456789012345678');               // ID — текстовая колонка, значение цело
+  assert.strictEqual(r[1][2], '=HYPERLINK("http://x")');            // записано как текст
+  assert.strictEqual(r[2][2], '+7 акция'); assert.strictEqual(r[3][2], '-abc');
+  assert.strictEqual(r[4][2], '-5');                                // обычное отрицательное число не экранируется
+  // без экранирования строка осталась бы формулой: проверяем сам предикат
+  assert.strictEqual(env.run(`safeCell_('=1+1')`), "'=1+1");
+  assert.strictEqual(env.run(`safeCell_('обычный текст')`), 'обычный текст');
+});
+
+// ---------- OAuth ----------
+const q = (u) => new URL(u).searchParams;
+function setApp(env, pid, id, secret) { env.props.script['OAUTH_' + pid.toUpperCase() + '_APP'] = json({ id, secret }); }
+
+test('OAuth: вход запрашивает ключи, показывает Redirect URI, создаёт state-токен и диалог со ссылкой', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.ui.answers.push('yid123', 'ysecret12345');
+  env.run('oauthLoginYandex()');
+  assert.ok(env.ui.prompts[0].text.includes('https://script.google.com/macros/d/SCRIPT123/usercallback'));
+  assert.deepStrictEqual(JSON.parse(env.props.script.OAUTH_YANDEX_APP), { id: 'yid123', secret: 'ysecret12345' });
+  const dlg = env.ui.dialogs[0].html;
+  assert.ok(dlg.includes('https://oauth.yandex.ru/authorize?') && dlg.includes('client_id=yid123') && dlg.includes('state=STATE_1'));
+  assert.deepStrictEqual([env.stateTokens[0].method, env.stateTokens[0].args.provider, env.stateTokens[0].timeout], ['oauthCallback', 'yandex', 900]);
+  // повторный вход ключи уже не спрашивает; Meta и TikTok строят свои URL
+  setApp(env, 'meta', 'mid', 'msecret1234'); setApp(env, 'tiktok', 'ttid', 'ttsecret1234');
+  env.run('oauthLoginMeta()'); env.run('oauthLoginTiktok()');
+  assert.strictEqual(env.ui.prompts.length, 2);
+  assert.ok(env.ui.dialogs[1].html.includes('facebook.com') && env.ui.dialogs[1].html.includes('scope=ads_read'));
+  assert.ok(env.ui.dialogs[2].html.includes('business-api.tiktok.com%2Fportal') === false && env.ui.dialogs[2].html.includes('/portal/auth?app_id=ttid'));
+  // отмена и неверный формат ключей ничего не сохраняют
+  const env2 = makeEnv(); env2.load('Code.gs');
+  env2.ui.answers.push('bad id!', 'ysecret12345'); env2.run('oauthLoginYandex()');
+  assert.strictEqual(env2.props.script.OAUTH_YANDEX_APP, undefined);
+  env2.ui.answers.push(null); env2.run('oauthLoginYandex()');
+  assert.strictEqual(env2.ui.dialogs.length, 0);
+});
+
+test('OAuth Яндекс: обмен кода, токен приоритетнее ручного, продление по refresh_token', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  setApp(env, 'yandex', 'yid', 'YA_SECRET_1');
+  env.props.script.YANDEX_TOKEN = 'MANUAL_TOKEN';
+  env.routes.push({ match: (u) => u === 'https://oauth.yandex.ru/token', reply: (u, o) => {
+    if (o.payload.grant_type === 'authorization_code') { assert.strictEqual(o.payload.code, 'CODE_Y'); return { body: { access_token: 'YA_ACCESS', refresh_token: 'YA_REFRESH', expires_in: 31536000 } }; }
+    assert.strictEqual(o.payload.refresh_token, 'YA_REFRESH'); return { body: { access_token: 'YA_ACCESS_2', expires_in: 31536000 } };
+  } });
+  const page = env.run(`oauthCallback({parameter:{provider:'yandex', code:'CODE_Y', state:'s'}})`);
+  assert.ok(page.content.includes('Готово'));
+  assert.strictEqual(env.run(`getToken_('YANDEX_TOKEN')`), 'YA_ACCESS');   // OAuth > ручной
+  const tok = JSON.parse(env.props.script.OAUTH_YANDEX); tok.expiresAt = Date.now() + 5 * 864e5; env.props.script.OAUTH_YANDEX = json(tok);
+  assert.strictEqual(env.run(`getToken_('YANDEX_TOKEN')`), 'YA_ACCESS_2');  // продлён
+  assert.strictEqual(JSON.parse(env.props.script.OAUTH_YANDEX).refreshToken, 'YA_REFRESH');
+  // без OAuth работает ручной токен; без обоих — понятная ошибка
+  env.run(`PropertiesService.getScriptProperties().deleteProperty('OAUTH_YANDEX')`);
+  assert.strictEqual(env.run(`getToken_('YANDEX_TOKEN')`), 'MANUAL_TOKEN');
+  env.run(`PropertiesService.getScriptProperties().deleteProperty('YANDEX_TOKEN')`);
+  assert.throws(() => env.run(`getToken_('YANDEX_TOKEN')`), /Вход через OAuth/);
+});
+
+test('OAuth Яндекс: истёкший токен без возможности продления → ошибка с инструкцией', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  setApp(env, 'yandex', 'yid', 'YA_SECRET_1');
+  env.props.script.OAUTH_YANDEX = json({ accessToken: 'DEAD', refreshToken: 'R', expiresAt: Date.now() - 1000 });
+  env.routes.push({ match: () => true, reply: { code: 400, body: { error: 'invalid_grant' } } });
+  assert.throws(() => env.run(`getToken_('YANDEX_TOKEN')`), /истёк.*войдите заново/);
+});
+
+test('OAuth Meta: код → короткий токен → долгоживущий; продление при <7 дней; scope ads_read', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  setApp(env, 'meta', 'mid', 'META_SECRET_1');
+  let n = 0;
+  env.routes.push({ match: (u) => u.includes('graph.facebook.com') && u.includes('/oauth/access_token'), reply: (u) => {
+    n++; const p = q(u);
+    if (p.get('code')) return { body: { access_token: 'SHORT', expires_in: 3600 } };
+    assert.strictEqual(p.get('grant_type'), 'fb_exchange_token');
+    return { body: { access_token: 'LONG_' + n, expires_in: 5184000 } };
+  } });
+  env.run(`oauthCallback({parameter:{provider:'meta', code:'MC'}})`);
+  assert.strictEqual(env.run(`getToken_('META_TOKEN')`), 'LONG_2'); assert.strictEqual(n, 2);
+  const tok = JSON.parse(env.props.script.OAUTH_META); tok.expiresAt = Date.now() + 2 * 864e5; env.props.script.OAUTH_META = json(tok);
+  assert.strictEqual(env.run(`getToken_('META_TOKEN')`), 'LONG_3');
+  assert.ok(env.run('OAUTH.meta.authorizeUrl({id:"x"}, "r", "s")').includes('scope=ads_read'));
+});
+
+test('OAuth TikTok: auth_code → токен и список кабинетов; ошибки провайдера безопасны', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  setApp(env, 'tiktok', 'ttid', 'TT_SECRET_1');
+  env.routes.push({ match: (u) => u.includes('oauth2/access_token'), reply: (u, o) => {
+    const b = JSON.parse(o.payload); assert.deepStrictEqual([b.app_id, b.secret, b.auth_code], ['ttid', 'TT_SECRET_1', 'AC']);
+    return { body: { code: 0, data: { access_token: 'TT_TOKEN', advertiser_ids: ['111', '222'] } } };
+  } });
+  env.run(`oauthCallback({parameter:{provider:'tiktok', auth_code:'AC'}})`);
+  assert.strictEqual(env.run(`getToken_('TIKTOK_TOKEN')`), 'TT_TOKEN');
+  assert.deepStrictEqual(JSON.parse(env.props.script.OAUTH_TIKTOK).advertiserIds, ['111', '222']);
+  // колбэк: чужой провайдер, ошибка от провайдера (с HTML), отсутствие кода
+  assert.ok(env.run(`oauthCallback({parameter:{provider:'evil', code:'x'}})`).content.includes('Неизвестный провайдер'));
+  const esc = env.run(`oauthCallback({parameter:{provider:'tiktok', error:'denied', error_description:'<script>alert(1)</script>'}})`).content;
+  assert.ok(!esc.includes('<script>') && esc.includes('&lt;script&gt;'));
+  assert.ok(env.run(`oauthCallback({parameter:{provider:'tiktok'}})`).content.includes('не вернул код'));
+  env.routes.length = 0;
+  env.routes.push({ match: () => true, reply: { body: { code: 40002, message: 'bad secret TT_SECRET_1 and code AC' } } });
+  const leak = env.run(`oauthCallback({parameter:{provider:'tiktok', auth_code:'AC'}})`).content;
+  assert.ok(leak.includes('Ошибка авторизации') && !leak.includes('TT_SECRET_1'));
+});
+
+test('Источники используют OAuth-токены: Meta и TikTok отправляют их в запросах', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.OAUTH_META = json({ accessToken: 'META_OAUTH', refreshToken: '', expiresAt: 0 });
+  env.props.script.OAUTH_TIKTOK = json({ accessToken: 'TT_OAUTH', refreshToken: '', expiresAt: 0 });
+  env.routes.push({ match: (u) => u.includes('graph.facebook.com') && u.includes('/insights'), reply: { body: { data: [{ date_start: '2026-10-01', impressions: '5' }] } } });
+  env.routes.push({ match: (u) => u.includes('report/integrated/get'), reply: { body: { code: 0, data: { list: [{ dimensions: { campaign_id: '1', stat_time_day: '2026-10-01 00:00:00' }, metrics: { spend: '1' } }], page_info: { total_page: 1 } } } } });
+  env.run(`metaAds_({account:'123456', from:'2026-10-01', to:'2026-10-01', metrics:['impressions'], dims:[], level:'campaign', extra:{}})`);
+  env.run(`tiktokAds_({account:'12345678', from:'2026-10-01', to:'2026-10-01', metrics:['spend'], dims:['campaign_id','stat_time_day'], level:'', extra:{}})`);
+  assert.ok(env.fetchLog.some((f) => f.opts.headers && f.opts.headers.Authorization === 'Bearer META_OAUTH'));
+  assert.ok(env.fetchLog.some((f) => f.opts.headers && f.opts.headers['Access-Token'] === 'TT_OAUTH'));
+});
+
+test('Статус и отключение OAuth', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  setApp(env, 'yandex', 'yid', 'YA_SECRET_1');
+  env.props.script.OAUTH_YANDEX = json({ accessToken: 'AT', refreshToken: 'RT', expiresAt: Date.now() + 864e5 });
+  env.run('oauthShowStatus()');
+  const text = env.ui.alerts[0];
+  assert.ok(text.includes('✓ подключено') && text.includes('usercallback') && !text.includes('YA_SECRET_1') && !text.includes('AT'.repeat(3)));
+  env.ui.answers.push('yandex'); env.run('oauthDisconnect()');
+  assert.strictEqual(env.props.script.OAUTH_YANDEX, undefined); assert.strictEqual(env.props.script.OAUTH_YANDEX_APP, undefined);
+  env.ui.answers.push('nope'); env.run('oauthDisconnect()');
+  assert.ok(env.ui.alerts.some((a) => a.includes('Неизвестный провайдер')));
+});
+
+// ---------- скрипт Google Ads ----------
+test('Google Ads: {DATES} → период по вчера, история накапливается, формулы экранируются', () => {
+  const env = makeEnv();
+  const queries = [];
+  let mult = 1;
+  env.SpreadsheetApp.openByUrl = () => env.SpreadsheetApp.getActive();
+  env.Logger = { log() {} };
+  env.AdsApp = { search: (query) => {
+    queries.push(query);
+    const m = query.match(/BETWEEN '(\d{4}-\d{2}-\d{2})' AND '(\d{4}-\d{2}-\d{2})'/);
+    const rows = []; for (let d = m[1]; d <= m[2]; d = new Date(Date.parse(d + 'T00:00:00Z') + 864e5).toISOString().slice(0, 10)) {
+      rows.push({ segments: { date: d }, campaign: { id: '123456789012345678', name: d === m[2] ? '=SUM(1)' : 'Brand' }, metrics: { impressions: String(mult), clicks: '1', costMicros: '2500000', ctr: 0.1, averageCpc: '1500000', conversions: 1.5, conversionsValue: 3 } });
+    }
+    let i = 0; return { hasNext: () => i < rows.length, next: () => rows[i++] };
+  } };
+  env.load('GoogleAds.js');
+  env.run('REPORTS[0].days = 5; main()');
+  assert.ok(queries[0].includes(`BETWEEN '${iso(-5)}' AND '${iso(-1)}'`));
+  const sh = env.sheets['Google Ads'];
+  assert.strictEqual(sh.getLastRow(), 6);
+  assert.strictEqual(sh.data[1][1], '123456789012345678');                // ID не потерял точность
+  assert.strictEqual(sh.data[5][2], '=SUM(1)');                           // записано как текст
+  assert.strictEqual(sh.data[1][6], 2.5);                                 // cost_micros / 1e6
+  mult = 7; env.run('REPORTS[0].days = 2; main()');
+  const imp = sh.data.slice(1).map((r) => r[4]);
+  assert.deepStrictEqual(imp, [1, 1, 1, 7, 7]);                           // старые дни целы, последние 2 заменены
+  assert.strictEqual(sh.getLastRow(), 6);
+});
+
+test('Google Ads: запрос без {DATES} работает как раньше (перезапись)', () => {
+  const env = makeEnv();
+  env.SpreadsheetApp.openByUrl = () => env.SpreadsheetApp.getActive(); env.Logger = { log() {} };
+  env.AdsApp = { search: () => { const rows = [{ segments: { date: '2026-10-01' }, campaign: { id: '1', name: 'A' }, metrics: { impressions: '3' } }]; let i = 0; return { hasNext: () => i < rows.length, next: () => rows[i++] }; } };
+  env.load('GoogleAds.js');
+  env.run(`REPORTS.length = 0; REPORTS.push({sheet:'Old', query:'SELECT segments.date, campaign.id, campaign.name, metrics.impressions FROM campaign WHERE segments.date DURING LAST_7_DAYS'}); main(); main();`);
+  assert.strictEqual(env.sheets.Old.getLastRow(), 2);
+});
+
+test('Директ: ReportName детерминирован (хэш параметров), разные параметры — разные имена', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.YANDEX_TOKEN = 'Y_TOKEN';
+  env.routes.push({ match: (u) => u.includes('api.direct.yandex.com'), reply: { code: 200, body: 'Date\tClicks\n2026-10-01\t5\n' } });
+  const call = (to) => env.run(`yandexDirect_({account:'', from:'2026-10-01', to:'${to}', metrics:['Date','Clicks'], dims:[], level:'', extra:{}})`);
+  call('2026-10-02'); call('2026-10-02'); call('2026-10-03');
+  const names = env.fetchLog.filter((f) => f.url.includes('api.direct.yandex.com')).map((f) => JSON.parse(f.opts.payload).params.ReportName);
+  assert.strictEqual(names.length, 3);
+  assert.ok(/^gs_[0-9a-f]{16}$/.test(names[0]));
+  assert.strictEqual(names[0], names[1]);
+  assert.notStrictEqual(names[0], names[2]);
+});
+
+test('Meta: paging.next на чужой хост → ошибка, токен туда не уходит', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.OAUTH_META = json({ accessToken: 'META_OAUTH', refreshToken: '', expiresAt: 0 });
+  env.routes.push({ match: (u) => u.includes('graph.facebook.com'), reply: { body: { data: [{ date_start: '2026-10-01', impressions: '5' }], paging: { next: 'https://evil.example/steal' } } } });
+  assert.throws(() => env.run(`metaAds_({account:'123456', from:'2026-10-01', to:'2026-10-01', metrics:['impressions'], dims:[], level:'campaign', extra:{}})`), /недопустим/);
+  assert.ok(!env.fetchLog.some((f) => f.url.includes('evil.example')));
+});
+
+test('Манифест: urlFetchWhitelist покрывает все хосты, к которым обращается код', () => {
+  const fs = require('fs'); const path = require('path');
+  const m = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'appsscript.json'), 'utf8'));
+  const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
+  const hosts = new Set((code.match(/https:\/\/[a-z0-9.-]+\//g) || []).filter((h) => !/script\.google\.com|www\.facebook\.com|docs\.google|example\.com/.test(h)));
+  hosts.forEach((h) => assert.ok(m.urlFetchWhitelist.includes(h), 'нет в whitelist: ' + h));
+});
+
+console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));
