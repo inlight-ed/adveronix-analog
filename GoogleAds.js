@@ -1,5 +1,5 @@
 /**
- * Выгрузка Google Ads в Google Таблицу — бесплатно, через встроенные «Скрипты Google Ads». v2.3
+ * Выгрузка Google Ads в Google Таблицу — бесплатно, через встроенные «Скрипты Google Ads». v2.4
  * v2.1: история накапливается. В запросе вместо периода пишите {DATES}, а `days` задаёт, сколько последних дней
  * перезагружать при каждом запуске; остальная история на листе сохраняется. Запрос без {DATES} работает как раньше (перезапись).
  * Куда вставлять: Google Ads → Инструменты → Массовые действия → Скрипты → «+».
@@ -7,6 +7,8 @@
  * Работает в обычном аккаунте и в MCC (для MCC перечислите аккаунты в ACCOUNT_IDS).
  * Для очень большого MCC замените последовательный select на AdsManagerApp.executeInParallel.
  */
+
+const VERSION = '2.4';
 
 // ===== НАСТРОЙКИ =====
 const SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/ВАШ_ID_ТАБЛИЦЫ/edit';
@@ -190,33 +192,43 @@ function write_(ss, name, headers, rows, range) {
     const merged = oldHeaders.slice();
     hdr.forEach(function (h) { if (merged.indexOf(h) < 0) merged.push(h); });
     const body = oldRows - 1;
+    let prefixLast = '';
     if (merged.length === oldHeaders.length && body > 0) {
       const dates = sh.getRange(2, di + 1, body, 1).getValues();
-      let prev = '';
       while (skip < body) {
         const d = cellDate_(dates[skip][0], tz);
-        if (d && d >= range.from && d >= prev) break;
-        if (!d || d < prev) { skip = 0; break; }
-        prev = d; skip++;
+        if (!d || d >= range.from) break;                   // период или строка без даты — дальше переписываем
+        if (d < prefixLast) { skip = 0; break; }            // нарушен порядок — переписываем всё
+        prefixLast = d; skip++;
       }
+      if (!skip) prefixLast = '';
     }
-    const rest = body - skip > 0 ? sh.getRange(2 + skip, 1, body - skip, oldCols).getValues() : [];
-    const kept = [];
-    rest.forEach(function (row) {
-      const d = cellDate_(row[di], tz);
-      if (!d || (d >= range.from && d <= range.to)) return;
-      const out = merged.map(function (_, j) { return j < row.length && row[j] !== undefined ? row[j] : ''; });
-      out[di] = d;
-      kept.push(out);
-    });
+    const collect = function (from) {
+      const rest = body - from > 0 ? sh.getRange(2 + from, 1, body - from, oldCols).getValues() : [];
+      const out = [];
+      rest.forEach(function (row) {
+        if (row.every(function (v) { return v === '' || v === null || v === undefined; })) return;   // пустые строки
+        const d = cellDate_(row[di], tz);
+        if (d && d >= range.from && d <= range.to) return;   // заменится свежими данными
+        // строки без даты (заметки, итоги) сохраняются и уходят в конец листа
+        const o = merged.map(function (_, j) { return j < row.length && row[j] !== undefined ? row[j] : ''; });
+        o[di] = d;
+        out.push(o);
+      });
+      return out;
+    };
+    let kept = collect(skip);
+    // хвост содержит даты раньше неизменного начала (лист сортировали вручную) — переписываем всё
+    if (skip && kept.some(function (o) { return o[di] && o[di] < prefixLast; })) { skip = 0; kept = collect(0); }
     const map = merged.map(function (h) { return hdr.indexOf(h); });
     data = kept.concat(data.map(function (r) { return map.map(function (i) { return i < 0 ? '' : r[i]; }); }));
     hdr = merged;
   }
   if (upsert) {
     const di2 = hdr.indexOf(dateName);
+    const k = function (v) { return String(v) || '\uffff'; };   // строки без даты — в конец
     data = data.map(function (r, i) { return { r: r, i: i }; }).sort(function (x, y) {
-      const a = String(x.r[di2]), b = String(y.r[di2]);
+      const a = k(x.r[di2]), b = k(y.r[di2]);
       return a < b ? -1 : a > b ? 1 : x.i - y.i;
     }).map(function (o) { return o.r; });
   }
@@ -245,5 +257,10 @@ function write_(ss, name, headers, rows, range) {
   if (upsert && data.length) sh.getRange(2 + skip, hdr.indexOf(dateName) + 1, data.length, 1).setNumberFormat('yyyy-mm-dd');
   sh.getRange(1, 1, 1, width).setFontWeight('bold').setBackground('#f3f4f6');
   sh.setFrozenRows(1);
+  if (sh.getProtections(SpreadsheetApp.ProtectionType.SHEET).length === 0) {
+    const p = sh.protect();
+    p.setDescription('Сырые данные Google Ads. Формулы и дашборды — на отдельных листах.');
+    p.setWarningOnly(true);
+  }
   return 'OK';
 }

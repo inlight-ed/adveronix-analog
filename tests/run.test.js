@@ -559,4 +559,136 @@ test('Строки без даты (заметки) сохраняются и у
     ['2026-10-05', 2], ['2026-10-06', 2], ['', 'заметка']]);
 });
 
+// ---------- v2.4 ----------
+test('Докачка: TIME_BUDGET → продолжение через триггер → ❌ после 2 попыток, следующая строка выполняется', () => {
+  const { env, cfg } = ga4Env();
+  env.AnalyticsData.Properties.runReport = (req, property) => {
+    if (property === 'properties/1') throw new Error('TIME_BUDGET');
+    return { rows: [{ dimensionValues: [{ value: '20261001' }], metricValues: [{ value: '5' }] }], rowCount: 1 };
+  };
+  cfg.data[1] = [true, 'GA4', '1', 'A', 'LAST_3_DAYS', '', 'date', 'sessions', '', '', '', ''];
+  cfg.data[2] = [true, 'GA4', '2', 'B', 'LAST_3_DAYS', '', 'date', 'sessions', '', '', '', ''];
+  env.run('refreshAll()');
+  assert.ok(/^⏸ .*попытка 2/.test(cfg.data[1][9]), cfg.data[1][9]);
+  assert.strictEqual(env.props.script.RESUME_ROW, '2');
+  assert.deepStrictEqual(env.triggers.map((t) => t.getHandlerFunction()), ['continueRefresh']);
+  assert.strictEqual(cfg.data[2][9], '');                                     // до строки 3 не дошли
+  const runId = env.props.script.RUN_ID;
+  env.run('continueRefresh()');
+  assert.strictEqual(env.props.script.RUN_ID, runId);                        // тот же прогон
+  assert.ok(/^❌ Не уложился в лимит времени за 2 попытки/.test(cfg.data[1][9]), cfg.data[1][9]);
+  assert.ok(/^✅ OK/.test(cfg.data[2][9]));
+  assert.strictEqual(env.triggers.length, 0);
+  assert.ok(!('RESUME_ROW' in env.props.script));
+  assert.ok(!Object.keys(env.props.script).some((k) => k.startsWith('ATT_')));
+});
+
+test('TikTok: период режется на куски по 30 дней, страницы перебираются', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.TIKTOK_TOKEN = 'T';
+  env.routes.push({ match: (u) => u.includes('report/integrated/get'), reply: (u) => {
+    const p = new URL(u).searchParams;
+    const page = Number(p.get('page'));
+    return { body: { code: 0, data: { list: [{ dimensions: { campaign_id: '1', stat_time_day: p.get('start_date') + ' 00:00:00' }, metrics: { spend: String(page) } }], page_info: { total_page: 2 } } } };
+  } });
+  const t = env.run(`tiktokAds_({account:'123', from:'2026-01-01', to:'2026-03-01', metrics:['spend'], dims:['campaign_id','stat_time_day'], level:'', extra:{}})`);
+  const ranges = env.fetchLog.map((f) => { const p = new URL(f.url).searchParams; return [p.get('start_date'), p.get('end_date'), p.get('page')]; });
+  assert.deepStrictEqual(ranges, [
+    ['2026-01-01', '2026-01-30', '1'], ['2026-01-01', '2026-01-30', '2'],
+    ['2026-01-31', '2026-03-01', '1'], ['2026-01-31', '2026-03-01', '2']]);
+  assert.strictEqual(t.rows.length, 4);
+  assert.strictEqual(t.rows[0][1], '2026-01-01');                            // stat_time_day без времени
+});
+
+test('Директ: 201/202 → ожидание retryIn и повтор с тем же ReportName', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.YANDEX_TOKEN = 'Y';
+  const sleeps = []; env.Utilities.sleep = (ms) => sleeps.push(ms);
+  let n = 0;
+  env.routes.push({ match: (u) => u.includes('api.direct.yandex.com'), reply: () => (++n < 3
+    ? { code: n === 1 ? 201 : 202, body: '', headers: { retryIn: '7' } }
+    : { code: 200, body: 'Date\tClicks\n2026-10-01\t5\n' }) });
+  env.run('startRun_(true)');
+  const t = env.run(`yandexDirect_({account:'', from:'2026-10-01', to:'2026-10-01', metrics:['Date','Clicks'], dims:[], level:'', extra:{}})`);
+  const names = env.fetchLog.map((f) => JSON.parse(f.opts.payload).params.ReportName);
+  assert.strictEqual(names.length, 3);
+  assert.ok(names.every((x) => x === names[0]));
+  assert.deepStrictEqual(sleeps, [7000, 7000]);
+  assert.deepStrictEqual(JSON.parse(json(t.rows)), [['2026-10-01', 5]]);
+});
+
+test('Ошибки прогона уходят одной сводкой в Telegram', () => {
+  const { env, cfg } = ga4Env();
+  env.props.script.TG_BOT_TOKEN = 'BOT'; env.props.script.TG_CHAT_ID = '-100';
+  env.routes.push({ match: (u) => u.includes('api.telegram.org'), reply: { body: { ok: true } } });
+  env.AnalyticsData.Properties.runReport = () => { throw new Error('PERMISSION_DENIED'); };
+  cfg.data[1] = [true, 'GA4', '1', 'A', 'LAST_3_DAYS', '', 'date', 'sessions', '', '', '', ''];
+  cfg.data[2] = [true, 'GA4', '2', 'B', 'LAST_3_DAYS', '', 'date', 'sessions', '', '', '', ''];
+  env.run('refreshAll()');
+  const tg = env.fetchLog.filter((f) => f.url === 'https://api.telegram.org/botBOT/sendMessage');
+  assert.strictEqual(tg.length, 1);
+  assert.strictEqual(tg[0].opts.payload.chat_id, '-100');
+  assert.ok(/проблем 2/.test(tg[0].opts.payload.text) && /Строка 2 \[GA4 → A\]: PERMISSION_DENIED/.test(tg[0].opts.payload.text));
+  assert.ok(!('RUN_ERRORS' in env.props.script));
+});
+
+test('OAuth: продление не удалось, но токен ещё жив → работает и предупреждает один раз', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  setApp(env, 'yandex', 'app', 'secret12345');
+  env.props.script.OAUTH_YANDEX = json({ accessToken: 'OLD', refreshToken: 'R', expiresAt: Date.now() + 10 * 864e5 });
+  env.routes.push({ match: (u) => u.includes('oauth.yandex.ru/token'), reply: { code: 400, body: { error: 'invalid_grant' } } });
+  env.console = { log() {}, error() {}, warn() {} };
+  assert.strictEqual(env.run(`getToken_('YANDEX_TOKEN')`), 'OLD');
+  assert.strictEqual(env.run(`getToken_('YANDEX_TOKEN')`), 'OLD');
+  const errs = JSON.parse(env.props.script.RUN_ERRORS);
+  assert.strictEqual(errs.length, 1);
+  assert.ok(/истекает через 10 дн/.test(errs[0]));
+});
+
+test('UTM Метрики и источники GA4 остаются текстом («2024»)', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  ['UTMCampaign', 'UTMSource', 'UTMMedium', 'UTMTerm', 'UTMContent', 'sessionSource', 'sessionCampaignName'].forEach((h) =>
+    assert.strictEqual(env.run(`normalize_('${h}', '2024')`), '2024', h));
+  assert.strictEqual(env.run(`normalize_('visits', '2024')`), 2024);
+  env.run(`writeTable_('U', {headers:['date','UTMCampaign','visits'], rows:[['2026-10-01','2024',3]]}, {from:'2026-10-01',to:'2026-10-01'}, {mode:''})`);
+  assert.strictEqual(env.sheets.U.data[1][1], '2024');
+});
+
+test('О версии: версия, Script ID, часовые пояса и Redirect URI', () => {
+  const env = makeEnv(); env.Session = { getScriptTimeZone: () => 'Asia/Almaty' }; env.load('Code.gs');
+  env.run('showVersion()');
+  const a = env.ui.alerts[0];
+  assert.ok(/Коннектор v\d+\.\d+/.test(a) && /SCRIPT123/.test(a) && /Asia\/Almaty/.test(a) && /usercallback/.test(a), a);
+  const ads = fs.readFileSync(path.join(ROOT, 'GoogleAds.js'), 'utf8').match(/const VERSION = '([\d.]+)'/)[1];
+  assert.strictEqual(env.run('VERSION'), ads);                                // версии файлов совпадают
+});
+
+test('Google Ads: заметка без даты переживает прогон и уходит в конец; лист защищён', () => {
+  const env = makeEnv();
+  env.SpreadsheetApp.openByUrl = () => env.SpreadsheetApp.getActive(); env.Logger = { log() {} };
+  env.AdsApp = { search: (query) => {
+    const m = query.match(/BETWEEN '(\d{4}-\d{2}-\d{2})' AND '(\d{4}-\d{2}-\d{2})'/);
+    const rows = []; for (let d = m[1]; d <= m[2]; d = new Date(Date.parse(d + 'T00:00:00Z') + 864e5).toISOString().slice(0, 10)) rows.push({ segments: { date: d }, metrics: { clicks: '1' } });
+    let i = 0; return { hasNext: () => i < rows.length, next: () => rows[i++] };
+  } };
+  env.load('GoogleAds.js');
+  env.run(`REPORTS.length = 0; REPORTS.push({sheet:'Ads', query:'SELECT segments.date, metrics.clicks FROM campaign WHERE {DATES}', days: 5}); main();`);
+  const sh = env.sheets.Ads;
+  assert.strictEqual(sh.protections.length, 1);
+  sh.data.splice(3, 0, ['', 'заметка'], ['', '']);
+  env.run(`REPORTS[0].days = 2; main();`);
+  const body = sh.data.slice(1, sh.getLastRow());
+  assert.strictEqual(body.length, 6);                                         // 5 дней + заметка, пустая строка убрана
+  assert.deepStrictEqual(body[5], ['', 'заметка']);
+  const d = body.slice(0, 5).map((r) => ymd(r[0]));
+  assert.deepStrictEqual(d, d.slice().sort());
+  assert.strictEqual(sh.protections.length, 1);                               // защита не дублируется
+});
+
+test('.claspignore исключает файлы, которые сломают проект Apps Script', () => {
+  const ign = fs.readFileSync(path.join(ROOT, '.claspignore'), 'utf8').split('\n').map((x) => x.trim());
+  ['GoogleAds.js', 'tests/**', '.github/**'].forEach((x) => assert.ok(ign.includes(x), x));
+  assert.ok(!ign.includes('Code.gs') && !ign.includes('appsscript.json'));
+});
+
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

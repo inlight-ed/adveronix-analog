@@ -1,0 +1,7 @@
+GoogleAds.js
+tests/**
+*.md
+LICENSE
+.github/**
+.gitignore
+.claspignore

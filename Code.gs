@@ -1,5 +1,5 @@
 /**
- * Бесплатный коннектор рекламных данных для Google Таблиц (аналог Adveronix). v2.3
+ * Бесплатный коннектор рекламных данных для Google Таблиц (аналог Adveronix).
  * v2.1: накопление истории по датам (вместо полной перезаписи) и вход через OAuth для Яндекса, Meta и TikTok.
  * Командная версия: замок от гонок, дедлайн внутри циклов, авто-докачка с защитой
  * от вечных повторов, ретраи по кодам площадок, Telegram-алерты, защита листов.
@@ -9,6 +9,8 @@
  */
 
 // ===================== НАСТРОЙКИ =====================
+
+const VERSION = '2.4';
 
 const CONFIG_SHEET = 'Отчёты';
 const META_API_VERSION = 'v26.0';
@@ -84,7 +86,17 @@ function onOpen() {
     .addSeparator()
     .addItem('Включить ежедневное обновление', 'enableDailyTrigger')
     .addItem('Выключить автообновление', 'disableTriggers')
+    .addSeparator()
+    .addItem('О версии', 'showVersion')
     .addToUi();
+}
+
+function showVersion() {
+  SpreadsheetApp.getUi().alert('Коннектор v' + VERSION +
+    '\nScript ID: ' + ScriptApp.getScriptId() +
+    '\nЧасовой пояс проекта: ' + Session.getScriptTimeZone() +
+    '\nЧасовой пояс таблицы: ' + SpreadsheetApp.getActive().getSpreadsheetTimeZone() +
+    '\n\nRedirect URI для OAuth:\n' + oauthRedirectUri_());
 }
 
 function setupConfigSheet() {
@@ -788,6 +800,8 @@ function saveOauthToken_(pid, tok) {
 }
 
 /** Актуальный токен провайдера или null, если вход через OAuth не выполнялся. Продлевает заранее. */
+const OAUTH_WARNED = {};
+
 function getOauthToken_(pid) {
   const p = OAUTH[pid];
   let tok = loadOauthToken_(pid);
@@ -805,6 +819,11 @@ function getOauthToken_(pid) {
       tok = fresh;
     } else if (left <= 0) {
       throw new Error('Вход через OAuth («' + p.title + '») истёк. Меню «📊 Коннектор» → «Вход через OAuth» → войдите заново.');
+    } else if (!OAUTH_WARNED[pid]) {
+      // токен ещё работает, но продлить не удалось — предупреждаем заранее (один раз за запуск)
+      OAUTH_WARNED[pid] = true;
+      pushError_('⚠ OAuth «' + p.title + '»: продление не удалось, токен истекает через ' +
+        Math.ceil(left / 864e5) + ' дн. — войдите заново: «📊 Коннектор» → «Вход через OAuth».');
     }
   }
   return tok.accessToken;
@@ -1107,7 +1126,7 @@ function isIdField_(h) {
 
 /** Текстовые разбивки (названия, запросы, страницы): не превращаем в числа — «007» и «2024» остаются как есть. */
 function isTextField_(h) {
-  return /(^|[._:a-z])(query|page|keyword|search_?term|criterion|name|url|path|title|landing_?page)$/i.test(String(h));
+  return /(^|[._:a-z])(query|page|keyword|search_?term|criterion|name|url|path|title|landing_?page|campaign|source|medium|term|content)$/i.test(String(h));
 }
 
 function normalize_(header, v) {
