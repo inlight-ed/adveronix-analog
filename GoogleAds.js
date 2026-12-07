@@ -1,5 +1,5 @@
 /**
- * Выгрузка Google Ads в Google Таблицу — бесплатно, через встроенные «Скрипты Google Ads». v2.2
+ * Выгрузка Google Ads в Google Таблицу — бесплатно, через встроенные «Скрипты Google Ads». v2.3
  * v2.1: история накапливается. В запросе вместо периода пишите {DATES}, а `days` задаёт, сколько последних дней
  * перезагружать при каждом запуске; остальная история на листе сохраняется. Запрос без {DATES} работает как раньше (перезапись).
  * Куда вставлять: Google Ads → Инструменты → Массовые действия → Скрипты → «+».
@@ -123,6 +123,11 @@ function isId_(f) {
   return /(^|\.)id$|_id$/.test(f);
 }
 
+/** Текстовые поля (названия, запросы, ключевые слова): не превращаем в числа, пишем как текст. */
+function isText_(f) {
+  return /(^|[._])(name|search_term|text|query|keyword|url|final_urls)$/.test(f);
+}
+
 function collect_(query, fields, rows, accountName) {
   const it = AdsApp.search(query);
   while (it.hasNext()) {
@@ -132,7 +137,7 @@ function collect_(query, fields, rows, accountName) {
       if (v === undefined || v === null) return '';
       if (/micros$/.test(f) || MONEY_IN_MICROS.indexOf(f) >= 0) return Number(v) / 1e6;
       if (typeof v === 'object') return JSON.stringify(v);
-      if (!isId_(f) && typeof v === 'string' && v.length < 16 && /^-?\d+(\.\d+)?$/.test(v)) return Number(v);
+      if (!isId_(f) && !isText_(f) && typeof v === 'string' && v.length < 16 && /^-?\d+(\.\d+)?$/.test(v)) return Number(v);
       return v;
     });
     rows.push(accountName !== null ? [accountName].concat(vals) : vals);
@@ -221,12 +226,18 @@ function write_(ss, name, headers, rows, range) {
   if (sh.getMaxRows() < total) sh.insertRowsAfter(sh.getMaxRows(), total - sh.getMaxRows());
   if (sh.getMaxColumns() < width) sh.insertColumnsAfter(sh.getMaxColumns(), width - sh.getMaxColumns());
   const idCol = hdr.map(isId_);
+  const textCol = hdr.map(isText_);
   idCol.forEach(function (isId, i) { if (isId) sh.getRange(1, i + 1, total, 1).setNumberFormat('@'); });
 
   sh.getRange(1, 1, 1, width).setValues([hdr]);
   const CHUNK = 20000;
   for (let s0 = 0; s0 < data.length; s0 += CHUNK) {
-    const chunk = data.slice(s0, s0 + CHUNK).map(function (r) { return r.map(function (v, i) { return idCol[i] ? v : safeCell_(v); }); });
+    const chunk = data.slice(s0, s0 + CHUNK).map(function (r) {
+      return r.map(function (v, i) {
+        if (idCol[i]) return v;
+        return textCol[i] && typeof v === 'string' && v !== '' ? "'" + v : safeCell_(v);
+      });
+    });
     sh.getRange(2 + skip + s0, 1, chunk.length, width).setValues(chunk);
   }
   if (oldRows > total) sh.getRange(total + 1, 1, oldRows - total, Math.max(oldCols, width)).clearContent();

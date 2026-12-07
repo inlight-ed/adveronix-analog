@@ -515,4 +515,48 @@ test('Google Ads: ошибка отчёта → письмо, Telegram и неу
   assert.ok(env.fetchLog.some((f) => f.url.includes('api.telegram.org/botBOT')));
 });
 
+// ---------- v2.3 ----------
+test('Ручное обновление строки при нехватке времени просит повторить вручную', () => {
+  const { env, cfg } = ga4Env();
+  cfg.data[1] = [true, 'GA4', '1', 'GA4', 'LAST_3_DAYS', '', 'date', 'sessions', '', '', '', ''];
+  env.AnalyticsData.Properties.runReport = () => { throw new Error('TIME_BUDGET'); };
+  env.SpreadsheetApp.getActiveSheet = () => ({ getName: () => 'Отчёты', getActiveCell: () => ({ getRow: () => 2 }) });
+  env.run('refreshSelected()');
+  assert.ok(/нажмите «Обновить выбранную строку» ещё раз \(попытка 2 из 2\)/.test(cfg.data[1][9]), cfg.data[1][9]);
+  assert.strictEqual(env.triggers.length, 0);                       // продолжение не планируется
+});
+
+test('Meta «reduce the amount of data» не повторяется; после последнего повтора нет лишнего ожидания', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.META_TOKEN = 'M';
+  env.routes.push({ match: (u) => u.includes('graph.facebook.com'), reply: { code: 400, body: { error: { code: 1, message: 'Please reduce the amount of data you\'re asking for, then retry your request' } } } });
+  assert.throws(() => env.run(`metaAds_({account:'1', from:'2026-10-01', to:'2026-10-01', metrics:[], dims:[], level:'', extra:{}})`), /слишком большой запрос/);
+  assert.strictEqual(env.fetchLog.length, 1);
+  const sleeps = []; env.Utilities.sleep = (ms) => sleeps.push(ms);
+  env.routes.unshift({ match: (u) => u.includes('busy.example'), reply: { code: 429, body: {} } });
+  assert.throws(() => env.run(`fetchJson_('https://busy.example/x')`), /перегружен/);
+  assert.deepStrictEqual(sleeps, [2000, 4000, 8000]);
+});
+
+test('Текстовые разбивки не превращаются в числа: запрос «007», кампания «2024»', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const t = env.run(`recordsToTable_([{date:'2026-10-01', campaign_name:'2024', query:'007', clicks:'5'}], [])`);
+  assert.deepStrictEqual(JSON.parse(json(t.rows[0])), ['2026-10-01', '2024', '007', 5]);
+  env.run(`writeTable_('Q', ${json(t)}, {from:'2026-10-01',to:'2026-10-01'}, {mode:''})`);
+  const row = env.sheets.Q.data[1];
+  assert.strictEqual(row[1], '2024'); assert.strictEqual(row[2], '007'); assert.strictEqual(row[3], 5);
+});
+
+test('Строки без даты (заметки) сохраняются и уходят в конец; пустые строки удаляются', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const rows = (from, to, v) => dayRows(from, to, 1).map((r) => [r[0], v]);
+  env.run(`writeTable_('Z', {headers:['date','x'], rows:${json(rows('2026-10-01', '2026-10-05', 1))}}, {from:'2026-10-01',to:'2026-10-05'}, {mode:''})`);
+  const sh = env.sheets.Z;
+  sh.data.splice(3, 0, ['', 'заметка'], ['', '']);                // заметка и пустая строка в середине
+  env.run(`writeTable_('Z', {headers:['date','x'], rows:${json(rows('2026-10-05', '2026-10-06', 2))}}, {from:'2026-10-05',to:'2026-10-06'}, {mode:''})`);
+  const body = sh.data.slice(1, sh.getLastRow()).map((r) => [ymd(r[0]), r[1]]);
+  assert.deepStrictEqual(body, [['2026-10-01', 1], ['2026-10-02', 1], ['2026-10-03', 1], ['2026-10-04', 1],
+    ['2026-10-05', 2], ['2026-10-06', 2], ['', 'заметка']]);
+});
+
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

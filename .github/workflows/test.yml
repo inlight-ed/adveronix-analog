@@ -1,0 +1,25 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Проверка синтаксиса
+        run: |
+          for f in Code.gs GoogleAds.js tests/run.test.js; do
+            node -e "new (require('vm').Script)(require('fs').readFileSync('$f','utf8'),{filename:'$f'})"
+          done
+          node -e "JSON.parse(require('fs').readFileSync('appsscript.json','utf8'))"
+      - name: Тесты
+        run: node tests/run.test.js

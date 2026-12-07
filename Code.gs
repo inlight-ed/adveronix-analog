@@ -1,5 +1,5 @@
 /**
- * Бесплатный коннектор рекламных данных для Google Таблиц (аналог Adveronix). v2.2
+ * Бесплатный коннектор рекламных данных для Google Таблиц (аналог Adveronix). v2.3
  * v2.1: накопление истории по датам (вместо полной перезаписи) и вход через OAuth для Яндекса, Meta и TikTok.
  * Командная версия: замок от гонок, дедлайн внутри циклов, авто-докачка с защитой
  * от вечных повторов, ретраи по кодам площадок, Telegram-алерты, защита листов.
@@ -260,12 +260,12 @@ function refreshSelected() {
     // повтор после ⏸ продолжает прежний прогон (тот же офлайн-отчёт Директа), иначе — новый
     startRun_(!PropertiesService.getScriptProperties().getProperty('ATT_' + r));
     const row = sh.getRange(r, 1, 1, HEADERS.length).getValues()[0];
-    runRow_(sh, r, row);   // при нехватке времени останется статус ⏸ — повторите вручную
+    runRow_(sh, r, row, true);   // при нехватке времени статус ⏸ попросит повторить вручную
   } finally { lock.releaseLock(); }
 }
 
 /** Возвращает null (ок), 'RESUME' (нужна докачка) или {error}. */
-function runRow_(sh, r, row) {
+function runRow_(sh, r, row, manual) {
   const props = PropertiesService.getScriptProperties();
   const attKey = 'ATT_' + r;
   const attempts = Number(props.getProperty(attKey) || 0) + 1;
@@ -291,7 +291,9 @@ function runRow_(sh, r, row) {
         sh.getRange(r, COL.STATUS, 1, 3).setValues([['❌ ' + err, new Date(), '']]);
         return { error: err };
       }
-      sh.getRange(r, COL.STATUS).setValue('⏸ Не хватило времени — продолжу через минуту (попытка ' + (attempts + 1) + ')');
+      sh.getRange(r, COL.STATUS).setValue(manual
+        ? '⏸ Не хватило времени — нажмите «Обновить выбранную строку» ещё раз (попытка ' + (attempts + 1) + ' из ' + MAX_ROW_ATTEMPTS + ')'
+        : '⏸ Не хватило времени — продолжу через минуту (попытка ' + (attempts + 1) + ')');
       SpreadsheetApp.flush();
       return 'RESUME';
     }
@@ -507,7 +509,7 @@ function searchConsole_(c) {
     rows: rows.slice(0, maxRows),
     // GSC сортирует по кликам, не по дате: обрезка теряет «хвостовые» запросы во всех днях периода
     warning: truncated ? 'Search Console: обрезано до ' + maxRows + ' строк (max_rows) — данные неполные. ' +
-      'Увеличьте max_rows (до 1 000 000), сократите период или уберите разбивки' : ''
+      'Увеличьте max_rows, сократите период или уберите разбивки' : ''
   };
 }
 
@@ -911,12 +913,19 @@ function fetchJson_(url, options) {
     const text = resp.getContentText();
     let json = null;
     try { json = JSON.parse(text); } catch (ignore) {}
-    const metaCode = json && json.error && typeof json.error === 'object' ? json.error.code : undefined;
+    const metaErr = json && json.error && typeof json.error === 'object' ? json.error : null;
+    const metaCode = metaErr ? metaErr.code : undefined;
+    // Meta отвечает кодом 1 и на «слишком большой запрос» — повтор того же запроса бесполезен
+    const tooBig = metaCode === 1 && /reduce the amount of data/i.test(String(metaErr.message || ''));
     const retry = code === 429 || code >= 500 ||
-      (metaCode !== undefined && META_RETRY_CODES.indexOf(metaCode) >= 0) ||   // Meta: лимит как HTTP 400
-      (json && json.code === 40100);                                          // TikTok: лимит как HTTP 200
-    if (retry) { Utilities.sleep(2000 * Math.pow(2, attempt)); continue; }
+      (metaCode !== undefined && !tooBig && META_RETRY_CODES.indexOf(metaCode) >= 0) ||   // Meta: лимит как HTTP 400
+      (json && json.code === 40100);                                                     // TikTok: лимит как HTTP 200
+    if (retry) {
+      if (attempt < 3) Utilities.sleep(2000 * Math.pow(2, attempt));   // после последней попытки не ждём
+      continue;
+    }
     if (!json) throw new Error('HTTP ' + code + ': ' + text.slice(0, 300));
+    if (tooBig) throw new Error('Meta: слишком большой запрос — сократите период, уберите разбивки или часть полей.');
     if (code >= 400) throw new Error('HTTP ' + code + ': ' + errorText_(json, text));
     return json;
   }
@@ -986,37 +995,46 @@ function writeTable_(name, table, range, cfg) {
     const body = oldRows - 1;
 
     // неизменное начало: строки до начала периода, идущие по возрастанию даты
+    let prefixLast = '';
     if (dateName && merged.length === oldHeaders.length && body > 0) {
       const dates = sh.getRange(2, oldDateIdx + 1, body, 1).getValues();
-      let prev = '';
       while (skip < body) {
         const d = cellDate_(dates[skip][0], tz);
-        if (d && d >= range.from && d >= prev) break;       // дошли до периода — дальше переписываем
-        if (!d || d < prev) { skip = 0; break; }            // пустая дата или нарушен порядок — переписываем всё
-        prev = d; skip++;
+        if (!d || d >= range.from) break;                   // период или строка без даты — дальше переписываем
+        if (d < prefixLast) { skip = 0; break; }            // нарушен порядок — переписываем всё
+        prefixLast = d; skip++;
       }
+      if (!skip) prefixLast = '';
     }
 
-    const rest = body - skip > 0 ? sh.getRange(2 + skip, 1, body - skip, oldCols).getValues() : [];
-    const kept = [];
-    rest.forEach(row => {
-      const d = dateName ? cellDate_(row[oldDateIdx], tz) : '';
-      if (dateName && !d) return;                                            // пустые строки пропускаем
-      const inRange = !dateName || (d >= range.from && d <= range.to);
-      const own = !key || oldKeyIdx < 0 || row[oldKeyIdx] === '' || String(row[oldKeyIdx]) === key;
-      if (inRange && own) return;                                            // заменится свежими данными
-      const out = merged.map((_, j) => (j < row.length && row[j] !== undefined) ? row[j] : '');
-      if (dateName) out[oldDateIdx] = d;
-      kept.push(out);
-    });
+    const collect = from => {
+      const rest = body - from > 0 ? sh.getRange(2 + from, 1, body - from, oldCols).getValues() : [];
+      const out = [];
+      rest.forEach(row => {
+        if (row.every(v => v === '' || v === null || v === undefined)) return;   // пустые строки
+        const d = dateName ? cellDate_(row[oldDateIdx], tz) : '';
+        // строки без даты (заметки, итоги) сохраняются и уходят в конец листа
+        const inRange = !dateName || (!!d && d >= range.from && d <= range.to);
+        const own = !key || oldKeyIdx < 0 || row[oldKeyIdx] === '' || String(row[oldKeyIdx]) === key;
+        if (inRange && own) return;                                              // заменится свежими данными
+        const o = merged.map((_, j) => (j < row.length && row[j] !== undefined) ? row[j] : '');
+        if (dateName) o[oldDateIdx] = d;
+        out.push(o);
+      });
+      return out;
+    };
+    let kept = collect(skip);
+    // хвост содержит даты раньше неизменного начала (лист сортировали вручную) — переписываем всё
+    if (skip && kept.some(o => o[oldDateIdx] && o[oldDateIdx] < prefixLast)) { skip = 0; kept = collect(0); }
     const map = merged.map(h => headers.indexOf(h));
     data = kept.concat(fresh.map(r => map.map(i => i < 0 ? '' : r[i])));
     headers = merged;
   }
   if (dateName) {
     const di = headers.indexOf(dateName);
+    const k = v => String(v) || '\uffff';   // строки без даты — в конец
     data = data.map((r, i) => ({ r: r, i: i })).sort((x, y) => {
-      const a = String(x.r[di]), b = String(y.r[di]);
+      const a = k(x.r[di]), b = k(y.r[di]);
       return a < b ? -1 : a > b ? 1 : x.i - y.i;
     }).map(o => o.r);
   }
@@ -1027,12 +1045,15 @@ function writeTable_(name, table, range, cfg) {
   if (sh.getMaxColumns() < width) sh.insertColumnsAfter(sh.getMaxColumns(), width - sh.getMaxColumns());
 
   const idCol = headers.map(h => h === ACCOUNT_HEADER || isIdField_(h));
+  const textCol = headers.map(h => isTextField_(h));
   idCol.forEach((isId, i) => { if (isId) sh.getRange(1, i + 1, total, 1).setNumberFormat('@'); });
 
   sh.getRange(1, 1, 1, width).setValues([headers]);
   const CHUNK = 20000;
   for (let s0 = 0; s0 < data.length; s0 += CHUNK) {
-    const chunk = data.slice(s0, s0 + CHUNK).map(r => r.map((v, i) => idCol[i] ? v : safeCell_(v)));
+    const chunk = data.slice(s0, s0 + CHUNK).map(r => r.map((v, i) => idCol[i] ? v
+      : textCol[i] && typeof v === 'string' && v !== '' ? "'" + v   // апостроф: Sheets не превратит в число/дату/формулу
+      : safeCell_(v)));
     sh.getRange(2 + skip + s0, 1, chunk.length, width).setValues(chunk);
   }
   // хвост от прежней, более длинной выгрузки
@@ -1084,8 +1105,13 @@ function isIdField_(h) {
   return /(^id$|_id$|\.id$|Id$|ID$|advertiser_ids?$)/.test(String(h));
 }
 
+/** Текстовые разбивки (названия, запросы, страницы): не превращаем в числа — «007» и «2024» остаются как есть. */
+function isTextField_(h) {
+  return /(^|[._:a-z])(query|page|keyword|search_?term|criterion|name|url|path|title|landing_?page)$/i.test(String(h));
+}
+
 function normalize_(header, v) {
-  if (typeof v !== 'string' || isIdField_(header)) return v;
+  if (typeof v !== 'string' || isIdField_(header) || isTextField_(header)) return v;
   if (v.length < 16 && /^-?\d+(\.\d+)?(e[-+]?\d+)?$/i.test(v)) return Number(v);
   return v;
 }
