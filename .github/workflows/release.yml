@@ -1,0 +1,36 @@
+name: release
+
+# После пуша в main: тесты, затем теги и релизы для новых версий из CHANGES.md.
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node tests/run.test.js
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # создание тегов и релизов
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # вся история и теги — чтобы найти коммиты версий
+      - name: Теги и релизы для новых версий
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release.sh
