@@ -1,5 +1,5 @@
 /**
- * Бесплатный коннектор рекламных данных для Google Таблиц (аналог Adveronix). v2.1
+ * Бесплатный коннектор рекламных данных для Google Таблиц (аналог Adveronix). v2.2
  * v2.1: накопление истории по датам (вместо полной перезаписи) и вход через OAuth для Яндекса, Meta и TikTok.
  * Командная версия: замок от гонок, дедлайн внутри циклов, авто-докачка с защитой
  * от вечных повторов, ретраи по кодам площадок, Telegram-алерты, защита листов.
@@ -27,6 +27,7 @@ const PROTECT_DATA_SHEETS = true;         // защита листов-выгр�
 const META_RETRY_CODES = [1, 2, 4, 17, 32, 613, 80000, 80001, 80002, 80003, 80004];
 
 let RUN_DEADLINE = 0;                     // ставится на каждый прогон
+let RUN_ID = '';                          // метка прогона: одинакова у докачки, новая у каждого нового обновления
 
 const HEADERS = [
   'Вкл', 'Источник', 'ID аккаунта / ресурса', 'Лист для данных', 'Период',
@@ -46,6 +47,9 @@ const TOKEN_PROVIDER = { META_TOKEN: 'meta', TIKTOK_TOKEN: 'tiktok', YANDEX_TOKE
 
 // Колонка даты, по которой выгрузка дописывается в историю. Нет такой колонки — лист перезаписывается целиком.
 const DATE_HEADER = /^(date|date_start|stat_time_day|segments\.date)$/i;
+
+// Колонка-ключ на листе, куда пишут несколько строк настроек: каждая строка заменяет только свои данные.
+const ACCOUNT_HEADER = 'source_account';
 
 const PERIODS = ['YESTERDAY', 'TODAY', 'LAST_7_DAYS', 'LAST_14_DAYS', 'LAST_30_DAYS', 'LAST_90_DAYS',
   'THIS_MONTH', 'LAST_MONTH', 'THIS_YEAR'];
@@ -186,7 +190,7 @@ function refreshAll() {
 function runFrom_(startRow) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) { toast_('Уже идёт обновление — дождитесь окончания.'); return; }
-  try { runLocked_(startRow); } finally { lock.releaseLock(); }
+  try { startRun_(true); runLocked_(startRow); } finally { lock.releaseLock(); }
 }
 
 /** Продолжение после паузы или жёсткого обрыва (вызывается временным триггером). */
@@ -195,6 +199,7 @@ function continueRefresh() {
   if (!lock.tryLock(10000)) return;   // активный прогон сам управляет цепочкой
   try {
     deleteTriggersFor_('continueRefresh');
+    startRun_(false);   // докачка продолжает тот же прогон
     const start = Number(PropertiesService.getScriptProperties().getProperty('RESUME_ROW') || 2);
     runLocked_(start);
   } finally { lock.releaseLock(); }
@@ -227,6 +232,13 @@ function runLocked_(startRow) {
   toast_('Обновление завершено.');
 }
 
+/** Новая метка прогона (fresh) или продолжение прежней. */
+function startRun_(fresh) {
+  const props = PropertiesService.getScriptProperties();
+  RUN_ID = (!fresh && props.getProperty('RUN_ID')) || Utilities.getUuid();
+  props.setProperty('RUN_ID', RUN_ID);
+}
+
 function scheduleResume_(r) {
   const props = PropertiesService.getScriptProperties();
   props.setProperty('RESUME_ROW', String(r));
@@ -245,6 +257,8 @@ function refreshSelected() {
   if (!lock.tryLock(10000)) throw new Error('Сейчас идёт другое обновление — попробуйте через минуту.');
   try {
     RUN_DEADLINE = Date.now() + MAX_RUNTIME_MS;
+    // повтор после ⏸ продолжает прежний прогон (тот же офлайн-отчёт Директа), иначе — новый
+    startRun_(!PropertiesService.getScriptProperties().getProperty('ATT_' + r));
     const row = sh.getRange(r, 1, 1, HEADERS.length).getValues()[0];
     runRow_(sh, r, row);   // при нехватке времени останется статус ⏸ — повторите вручную
   } finally { lock.releaseLock(); }
@@ -260,12 +274,14 @@ function runRow_(sh, r, row) {
   SpreadsheetApp.flush();
   try {
     const cfg = parseRow_(row);
+    if (sheetUsers_(sh, cfg.sheet) > 1) cfg.sharedKey = cfg.account ? cfg.source + ':' + cfg.account : cfg.source;
     const table = cfg.connector(cfg);
     const written = writeTable_(cfg.sheet, table, { from: cfg.from, to: cfg.to }, cfg);
-    sh.getRange(r, COL.STATUS, 1, 3).setValues([['✅ OK  ' + cfg.from + ' → ' + cfg.to +
-      (written === 'EMPTY' ? ' (данных нет — лист не менялся)' : ''), new Date(), table.rows.length]]);
+    const note = written === 'EMPTY' ? ' (данных нет — лист не менялся)' : '';
+    sh.getRange(r, COL.STATUS, 1, 3).setValues([[(table.warning ? '⚠ ' + table.warning + '  ' : '✅ OK  ') +
+      cfg.from + ' → ' + cfg.to + note, new Date(), table.rows.length]]);
     props.deleteProperty(attKey);
-    return null;
+    return table.warning ? { error: '⚠ ' + table.warning } : null;
   } catch (e) {
     const msg = String(e && e.message || e);
     if (msg === 'TIME_BUDGET') {
@@ -285,6 +301,16 @@ function runRow_(sh, r, row) {
     sh.getRange(r, COL.STATUS, 1, 3).setValues([['❌ ' + err, new Date(), '']]);
     return { error: err };
   }
+}
+
+/** Сколько строк настроек пишут в этот лист (включённые и выключенные — чтобы ключ не «прыгал»). */
+function sheetUsers_(sh, sheetName) {
+  const last = sh.getLastRow();
+  if (last < 2) return 0;
+  return sh.getRange(2, COL.SOURCE, last - 1, COL.SHEET - COL.SOURCE + 1).getValues().filter(v => {
+    const src = String(v[0]).trim().toUpperCase();
+    return src && (String(v[COL.SHEET - COL.SOURCE]).trim() || src) === sheetName;
+  }).length;
 }
 
 function parseRow_(row) {
@@ -451,7 +477,8 @@ function searchConsole_(c) {
   const pageSize = 25000;
   const rows = [];
   let startRow = 0;
-  while (rows.length < maxRows) {
+  let truncated = false;
+  while (true) {
     checkTime_();
     const body = {
       startDate: c.from,
@@ -471,18 +498,30 @@ function searchConsole_(c) {
     const part = j.rows || [];
     part.forEach(r => rows.push(r.keys.concat([r.clicks, r.impressions, r.ctr, r.position])));
     if (part.length < pageSize) break;
+    if (rows.length >= maxRows) { truncated = true; break; }   // дальше есть ещё строки
     startRow += pageSize;
   }
-  return { headers: dims.concat(['clicks', 'impressions', 'ctr', 'position']), rows: rows.slice(0, maxRows) };
+  if (rows.length > maxRows) truncated = true;
+  return {
+    headers: dims.concat(['clicks', 'impressions', 'ctr', 'position']),
+    rows: rows.slice(0, maxRows),
+    // GSC сортирует по кликам, не по дате: обрезка теряет «хвостовые» запросы во всех днях периода
+    warning: truncated ? 'Search Console: обрезано до ' + maxRows + ' строк (max_rows) — данные неполные. ' +
+      'Увеличьте max_rows (до 1 000 000), сократите период или уберите разбивки' : ''
+  };
 }
 
 // ===================== ЯНДЕКС ДИРЕКТ =====================
 
-/** Детерминированное имя отчёта Директа: gs_ + первые 16 hex-символов SHA-256 от параметров. */
+/**
+ * Имя отчёта Директа: gs_ + 16 hex-символов SHA-256 от параметров и метки прогона.
+ * Докачка внутри прогона (201/202 → продолжение через минуту) попадает в тот же офлайн-отчёт,
+ * а новый прогон (в том числе повторный в тот же день) получает свежие данные, а не сохранённый отчёт.
+ */
 function directReportName_(params) {
   const copy = Object.assign({}, params);
   delete copy.ReportName;
-  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, JSON.stringify(copy), Utilities.Charset.UTF_8);
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, JSON.stringify(copy) + '|' + RUN_ID, Utilities.Charset.UTF_8);
   return 'gs_' + bytes.map(b => ('0' + (b & 0xff).toString(16)).slice(-2)).join('').slice(0, 16);
 }
 
@@ -503,8 +542,6 @@ function yandexDirect_(c) {
   };
   if (c.extra.goals) params.Goals = splitList_(c.extra.goals).map(Number).filter(n => !isNaN(n));
   if (c.extra.attribution) params.AttributionModels = splitList_(c.extra.attribution);
-  // Имя отчёта = хэш параметров: повторный запрос (докачка после 201/202 или повтор прогона)
-  // попадает в тот же офлайн-отчёт, а не создаёт новый в очереди Директа.
   params.ReportName = directReportName_(params);
 
   const headers = {
@@ -643,7 +680,7 @@ function flushErrors_() {
   let arr = [];
   try { arr = JSON.parse(raw); } catch (ignore) { return; }
   if (!arr.length) return;
-  notify_('❌ Коннектор: ошибок ' + arr.length + '\n' + SpreadsheetApp.getActive().getUrl() + '\n\n' + arr.join('\n'));
+  notify_('❌ Коннектор: проблем ' + arr.length + '\n' + SpreadsheetApp.getActive().getUrl() + '\n\n' + arr.join('\n'));
 }
 
 function clearAttempts_() {
@@ -900,6 +937,10 @@ function errorText_(json, text) {
  *  - Есть колонка даты (date / date_start / stat_time_day / segments.date) → история накапливается:
  *    строки за период [from..to] заменяются, всё остальное остаётся. Режим можно задать явно в «Доп. параметрах»:
  *    mode=upsert или mode=replace (полная перезапись, как в v2.0).
+ *  - Лист общий для нескольких строк настроек (cfg.sharedKey) → добавляется колонка source_account,
+ *    и каждая строка заменяет только свои данные; данные других кабинетов на листе не трогаются.
+ *  - Начало листа (строки старше периода, уже отсортированные по дате) не перечитывается и не переписывается:
+ *    время записи зависит от размера периода, а не от всей накопленной истории.
  *  - Новые колонки (например, actions:purchase появились в Meta) дописываются справа, старые данные сохраняются.
  *  - Пустой ответ API не стирает накопленное. Лист не очищается до записи: при сбое старые данные остаются.
  * @return {'OK'|'EMPTY'}
@@ -911,46 +952,68 @@ function writeTable_(name, table, range, cfg) {
   const sh = ss.getSheetByName(name) || ss.insertSheet(name);
   const tz = ss.getSpreadsheetTimeZone();
   const mode = (cfg && cfg.mode) || '';
+  const key = (cfg && cfg.sharedKey) || '';   // непусто → лист общий для нескольких строк настроек
 
   let headers = table.headers.slice();
-  const fresh = table.rows.map(r => headers.map((_, i) => (r[i] === undefined || r[i] === null) ? '' : r[i]));
+  let fresh = table.rows.map(r => headers.map((_, i) => (r[i] === undefined || r[i] === null) ? '' : r[i]));
+  if (key) {
+    headers = [ACCOUNT_HEADER].concat(headers);
+    fresh = fresh.map(r => [key].concat(r));
+  }
   const oldRows = sh.getLastRow(), oldCols = sh.getLastColumn();
   const hasData = oldRows > 0 && oldCols > 0;
   if (!fresh.length && hasData) return 'EMPTY';
 
-  const dateName = headers.filter(h => DATE_HEADER.test(String(h)))[0];
   const dailyMeta = cfg && cfg.source === 'META' && cfg.extra && cfg.extra.time_increment &&
     String(cfg.extra.time_increment) !== '1';   // не посуточная разбивка — даты не уникальны
-  const upsert = mode !== 'replace' && !!dateName && !dailyMeta;
-  if (mode === 'upsert' && !upsert) throw new Error('mode=upsert: в отчёте нет колонки даты');
+  const dateName = mode !== 'replace' && !dailyMeta ? headers.filter(h => DATE_HEADER.test(String(h)))[0] : undefined;
+  if (mode === 'upsert' && !dateName) throw new Error('mode=upsert: в отчёте нет колонки даты');
+  const merge = !!dateName || !!key;   // дописываем/заменяем часть строк, а не весь лист
 
   let data = fresh;
-  if (upsert && hasData) {
-    const existing = sh.getRange(1, 1, oldRows, oldCols).getValues();
-    const oldHeaders = existing[0].map(String);
-    const oldDateIdx = oldHeaders.indexOf(dateName);
-    if (oldDateIdx < 0) {
+  let skip = 0;   // строк в начале листа (после заголовка), которые остаются как есть
+  if (merge && hasData) {
+    const oldHeaders = sh.getRange(1, 1, 1, oldCols).getValues()[0].map(String);
+    const oldDateIdx = dateName ? oldHeaders.indexOf(dateName) : -1;
+    if (dateName && oldDateIdx < 0) {
       throw new Error('На листе «' + name + '» нет колонки «' + dateName + '» — это не выгрузка коннектора. ' +
         'Укажите mode=replace один раз, чтобы перезаписать лист.');
     }
+    const oldKeyIdx = key ? oldHeaders.indexOf(ACCOUNT_HEADER) : -1;
     // объединяем заголовки: порядок старых колонок сохраняется, новые дописываются справа
     const merged = oldHeaders.slice();
     headers.forEach(h => { if (merged.indexOf(h) < 0) merged.push(h); });
-    const kept = [];
-    for (let i = 1; i < existing.length; i++) {
-      const row = existing[i];
-      const d = cellDate_(row[oldDateIdx], tz);
-      if (!d) continue;                              // пустые строки пропускаем
-      if (d >= range.from && d <= range.to) continue; // этот день будет заменён свежими данными
-      const out = merged.map((_, j) => (j < row.length && row[j] !== undefined) ? row[j] : '');
-      out[oldDateIdx] = d;
-      kept.push(out);
+    const body = oldRows - 1;
+
+    // неизменное начало: строки до начала периода, идущие по возрастанию даты
+    if (dateName && merged.length === oldHeaders.length && body > 0) {
+      const dates = sh.getRange(2, oldDateIdx + 1, body, 1).getValues();
+      let prev = '';
+      while (skip < body) {
+        const d = cellDate_(dates[skip][0], tz);
+        if (d && d >= range.from && d >= prev) break;       // дошли до периода — дальше переписываем
+        if (!d || d < prev) { skip = 0; break; }            // пустая дата или нарушен порядок — переписываем всё
+        prev = d; skip++;
+      }
     }
+
+    const rest = body - skip > 0 ? sh.getRange(2 + skip, 1, body - skip, oldCols).getValues() : [];
+    const kept = [];
+    rest.forEach(row => {
+      const d = dateName ? cellDate_(row[oldDateIdx], tz) : '';
+      if (dateName && !d) return;                                            // пустые строки пропускаем
+      const inRange = !dateName || (d >= range.from && d <= range.to);
+      const own = !key || oldKeyIdx < 0 || row[oldKeyIdx] === '' || String(row[oldKeyIdx]) === key;
+      if (inRange && own) return;                                            // заменится свежими данными
+      const out = merged.map((_, j) => (j < row.length && row[j] !== undefined) ? row[j] : '');
+      if (dateName) out[oldDateIdx] = d;
+      kept.push(out);
+    });
     const map = merged.map(h => headers.indexOf(h));
     data = kept.concat(fresh.map(r => map.map(i => i < 0 ? '' : r[i])));
     headers = merged;
   }
-  if (upsert) {
+  if (dateName) {
     const di = headers.indexOf(dateName);
     data = data.map((r, i) => ({ r: r, i: i })).sort((x, y) => {
       const a = String(x.r[di]), b = String(y.r[di]);
@@ -958,25 +1021,25 @@ function writeTable_(name, table, range, cfg) {
     }).map(o => o.r);
   }
 
-  const width = headers.length, total = data.length + 1;
+  const width = headers.length, total = 1 + skip + data.length;
   if (total * Math.max(width, oldCols) > 9500000) throw new Error('Лист упрётся в лимит 10 млн ячеек — сузьте период/разбивки или используйте mode=replace.');
   if (sh.getMaxRows() < total) sh.insertRowsAfter(sh.getMaxRows(), total - sh.getMaxRows());
   if (sh.getMaxColumns() < width) sh.insertColumnsAfter(sh.getMaxColumns(), width - sh.getMaxColumns());
 
-  const idCol = headers.map(h => isIdField_(h));
+  const idCol = headers.map(h => h === ACCOUNT_HEADER || isIdField_(h));
   idCol.forEach((isId, i) => { if (isId) sh.getRange(1, i + 1, total, 1).setNumberFormat('@'); });
 
   sh.getRange(1, 1, 1, width).setValues([headers]);
   const CHUNK = 20000;
   for (let s0 = 0; s0 < data.length; s0 += CHUNK) {
     const chunk = data.slice(s0, s0 + CHUNK).map(r => r.map((v, i) => idCol[i] ? v : safeCell_(v)));
-    sh.getRange(2 + s0, 1, chunk.length, width).setValues(chunk);
+    sh.getRange(2 + skip + s0, 1, chunk.length, width).setValues(chunk);
   }
   // хвост от прежней, более длинной выгрузки
   if (oldRows > total) sh.getRange(total + 1, 1, oldRows - total, Math.max(oldCols, width)).clearContent();
   if (oldCols > width) sh.getRange(1, width + 1, Math.max(total, oldRows), oldCols - width).clearContent();
 
-  if (upsert && data.length) sh.getRange(2, headers.indexOf(dateName) + 1, data.length, 1).setNumberFormat('yyyy-mm-dd');
+  if (dateName && data.length) sh.getRange(2 + skip, headers.indexOf(dateName) + 1, data.length, 1).setNumberFormat('yyyy-mm-dd');
   sh.getRange(1, 1, 1, width).setFontWeight('bold').setBackground('#f3f4f6');
   sh.setFrozenRows(1);
 

@@ -26,6 +26,7 @@ class Sheet {
     const rg = {
       getValues() { const out = []; for (let i = 0; i < nr; i++) { const row = []; for (let j = 0; j < nc; j++) { const v = sh._cell(r + i, c + j); row.push(v === undefined ? '' : v); } out.push(row); } return out; },
       setValues(vals) {
+        (sh.writes = sh.writes || []).push([r, vals.length]);   // журнал записей: с какой строки и сколько
         vals.forEach((row, i) => {
           const t = (sh.data[r - 1 + i] = sh.data[r - 1 + i] || []);
           row.forEach((v, j) => {
@@ -89,7 +90,7 @@ function makeEnv(extraGlobals = {}) {
     HtmlService: { createHtmlOutput: (content) => ({ content, setWidth() { return this; }, setHeight() { return this; } }) },
     LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
     ScriptApp: {
-      getScriptId: () => 'SCRIPT123',
+      getScriptId: () => 'SCRIPT123', getOAuthToken: () => 'GOOGLE_TOKEN',
       getProjectTriggers: () => env.triggers.slice(),
       deleteTrigger: (t) => { env.triggers = env.triggers.filter((x) => x !== t); },
       newTrigger: (fn) => { const t = { getHandlerFunction: () => fn }; const b = { timeBased: () => b, after: () => b, everyDays: () => b, atHour: () => b, create: () => { env.triggers.push(t); return t; } }; return b; },
@@ -410,6 +411,108 @@ test('Манифест: urlFetchWhitelist покрывает все хосты, 
   const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
   const hosts = new Set((code.match(/https:\/\/[a-z0-9.-]+\//g) || []).filter((h) => !/script\.google\.com|www\.facebook\.com|docs\.google|example\.com/.test(h)));
   hosts.forEach((h) => assert.ok(m.urlFetchWhitelist.includes(h), 'нет в whitelist: ' + h));
+});
+
+// ---------- v2.2 ----------
+const ymd = (v) => (isDate(v) ? v.toISOString().slice(0, 10) : v);
+
+test('Общий лист: две строки настроек пишут в один лист и не затирают друг друга', () => {
+  const { env, cfg } = ga4Env();
+  env.AnalyticsData.Properties.runReport = (req, property) => {
+    const mult = property === 'properties/111' ? 1 : 1000;
+    const rows = dayRows(req.dateRanges[0].startDate, req.dateRanges[0].endDate, mult).map((r) => ({
+      dimensionValues: [{ value: r[0].replace(/-/g, '') }, { value: r[1] }], metricValues: [{ value: r[2] }] }));
+    return { rows, rowCount: rows.length };
+  };
+  cfg.data[1] = [true, 'GA4', '111', 'Сайты', 'LAST_3_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', ''];
+  cfg.data[2] = [true, 'GA4', '222', 'Сайты', 'LAST_3_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', ''];
+  env.run('refreshAll()');
+  const sh = env.sheets['Сайты'];
+  assert.strictEqual(sh.data[0][0], 'source_account');
+  const count = (k) => sh.data.slice(1).filter((r) => r[0] === k).length;
+  assert.strictEqual(count('GA4:111'), 3); assert.strictEqual(count('GA4:222'), 3);
+  cfg.data[1][4] = 'LAST_1_DAYS';   // повторный прогон первой строки за 1 день
+  env.run('refreshAll()');
+  assert.strictEqual(count('GA4:111'), 3); assert.strictEqual(count('GA4:222'), 3);
+  assert.strictEqual(sh.getLastRow(), 7);
+  const dates = sh.data.slice(1).map((r) => ymd(r[1]));
+  assert.deepStrictEqual(dates, dates.slice().sort());
+});
+
+test('Запись: строки старше периода не перечитываются и не переписываются', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const rows = (from, to, v) => dayRows(from, to, 1).map((r) => [r[0], v]);
+  env.run(`writeTable_('H', {headers:['date','x'], rows:${json(rows('2026-10-01', '2026-10-10', 1))}}, {from:'2026-10-01',to:'2026-10-10'}, {mode:''})`);
+  const sh = env.sheets.H; sh.writes = [];
+  env.run(`writeTable_('H', {headers:['date','x'], rows:${json(rows('2026-10-09', '2026-10-11', 2))}}, {from:'2026-10-09',to:'2026-10-11'}, {mode:''})`);
+  const body = sh.writes.filter((w) => w[0] > 1);
+  assert.deepStrictEqual(body, [[10, 3]]);                        // переписаны только 3 строки с 10-й
+  assert.strictEqual(sh.getLastRow(), 12);
+  assert.deepStrictEqual(sh.data.slice(1).map((r) => [ymd(r[0]), r[1]]).slice(7),
+    [['2026-10-08', 1], ['2026-10-09', 2], ['2026-10-10', 2], ['2026-10-11', 2]]);
+  // нарушен порядок дат → лист переписывается целиком и сортируется
+  const tmp = sh.data[2]; sh.data[2] = sh.data[3]; sh.data[3] = tmp; sh.writes = [];
+  env.run(`writeTable_('H', {headers:['date','x'], rows:${json(rows('2026-10-11', '2026-10-11', 3))}}, {from:'2026-10-11',to:'2026-10-11'}, {mode:''})`);
+  assert.deepStrictEqual(sh.writes.filter((w) => w[0] > 1), [[2, 11]]);
+  const d = sh.data.slice(1).map((r) => ymd(r[0]));
+  assert.deepStrictEqual(d, d.slice().sort());
+});
+
+test('GSC: обрезка по max_rows → статус ⚠ и сообщение в алертах', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const cfg = env.sheets['Отчёты'] = new Sheet('Отчёты');
+  cfg.data[0] = ['Вкл'];
+  cfg.data[1] = [true, 'GSC', 'sc-domain:x.kz', 'GSC', 'LAST_3_DAYS', 'web', 'date,query', '', 'max_rows=2', '', '', ''];
+  const d = iso(-1);
+  env.routes.push({ match: (u) => u.includes('searchconsole'), reply: { body: { rows: [1, 2, 3].map((i) => ({ keys: [d, 'q' + i], clicks: i, impressions: 1, ctr: 1, position: 1 })) } } });
+  const logs = []; env.console = { log: (m) => logs.push(m), error() {}, warn() {} };
+  env.run('refreshAll()');
+  assert.ok(/^⚠ Search Console: обрезано до 2 строк/.test(cfg.data[1][9]), cfg.data[1][9]);
+  assert.strictEqual(env.sheets.GSC.getLastRow(), 3);
+  assert.ok(logs.some((m) => /обрезано/.test(m)));
+  // без обрезки — обычный ✅
+  cfg.data[1][8] = 'max_rows=10'; env.run('refreshAll()');
+  assert.ok(/^✅ OK/.test(cfg.data[1][9]));
+});
+
+test('Директ: новый прогон — новое имя отчёта, докачка — то же', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.YANDEX_TOKEN = 'Y';
+  env.routes.push({ match: (u) => u.includes('api.direct.yandex.com'), reply: { code: 200, body: 'Date\tClicks\n2026-10-01\t5\n' } });
+  const call = `yandexDirect_({account:'', from:'2026-10-01', to:'2026-10-02', metrics:['Date','Clicks'], dims:[], level:'', extra:{}})`;
+  env.run(`startRun_(true); ${call}`);
+  env.run(`startRun_(false); ${call}`);   // continueRefresh
+  env.run(`startRun_(true); ${call}`);    // следующее обновление (в т.ч. в тот же день)
+  const n = env.fetchLog.map((f) => JSON.parse(f.opts.payload).params.ReportName);
+  assert.strictEqual(n[0], n[1]);
+  assert.notStrictEqual(n[1], n[2]);
+});
+
+test('Google Ads: ошибка отчёта → письмо, Telegram и неудачный запуск; хвост переписывается частично', () => {
+  const env = makeEnv();
+  const mails = [];
+  env.SpreadsheetApp.openByUrl = () => env.SpreadsheetApp.getActive(); env.Logger = { log() {} };
+  env.MailApp = { sendEmail: (to, subj, body) => mails.push({ to, subj, body }) };
+  env.routes.push({ match: (u) => u.includes('api.telegram.org'), reply: { body: { ok: true } } });
+  let days = 0;
+  env.AdsApp = { search: (query) => {
+    if (/FROM broken/.test(query)) throw new Error('Unrecognized field');
+    const m = query.match(/BETWEEN '(\d{4}-\d{2}-\d{2})' AND '(\d{4}-\d{2}-\d{2})'/);
+    const rows = []; for (let d = m[1]; d <= m[2]; d = new Date(Date.parse(d + 'T00:00:00Z') + 864e5).toISOString().slice(0, 10)) rows.push({ segments: { date: d }, metrics: { clicks: '1' } });
+    days = rows.length; let i = 0; return { hasNext: () => i < rows.length, next: () => rows[i++] };
+  } };
+  let src = fs.readFileSync(path.join(ROOT, 'GoogleAds.js'), 'utf8')
+    .replace("const ALERT_EMAIL = '';", "const ALERT_EMAIL = 'team@example.com';")
+    .replace("const TG_BOT_TOKEN = '';", "const TG_BOT_TOKEN = 'BOT';").replace("const TG_CHAT_ID = '';", "const TG_CHAT_ID = '-100';");
+  vm.runInContext(src, vm.createContext(env));
+  env.run = (code) => vm.runInContext(code, vm.createContext(env));
+  vm.runInContext(`REPORTS.length = 0; REPORTS.push({sheet:'Ads', query:'SELECT segments.date, metrics.clicks FROM campaign WHERE {DATES}', days: 10}); main();`, env);
+  const sh = env.sheets.Ads; sh.writes = [];
+  vm.runInContext(`REPORTS[0].days = 2; main();`, env);
+  assert.deepStrictEqual(sh.writes.filter((w) => w[0] > 1), [[10, 2]]);
+  assert.throws(() => vm.runInContext(`REPORTS.push({sheet:'Bad', query:'SELECT segments.date FROM broken WHERE {DATES}'}); main();`, env), /Отчётов с ошибкой: 1/);
+  assert.strictEqual(mails.length, 1); assert.ok(/Unrecognized field/.test(mails[0].body));
+  assert.ok(env.fetchLog.some((f) => f.url.includes('api.telegram.org/botBOT')));
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

@@ -1,5 +1,5 @@
 /**
- * Выгрузка Google Ads в Google Таблицу — бесплатно, через встроенные «Скрипты Google Ads». v2.1
+ * Выгрузка Google Ads в Google Таблицу — бесплатно, через встроенные «Скрипты Google Ads». v2.2
  * v2.1: история накапливается. В запросе вместо периода пишите {DATES}, а `days` задаёт, сколько последних дней
  * перезагружать при каждом запуске; остальная история на листе сохраняется. Запрос без {DATES} работает как раньше (перезапись).
  * Куда вставлять: Google Ads → Инструменты → Массовые действия → Скрипты → «+».
@@ -11,6 +11,11 @@
 // ===== НАСТРОЙКИ =====
 const SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/ВАШ_ID_ТАБЛИЦЫ/edit';
 const ACCOUNT_IDS = [];   // для MCC: ['123-456-7890', '987-654-3210']; для обычного — пусто
+
+// Оповещения об ошибках (необязательно). При ошибке запуск в Google Ads также помечается как неудачный.
+const ALERT_EMAIL = '';        // например 'team@example.com' (несколько — через запятую)
+const TG_BOT_TOKEN = '';       // токен бота: виден всем, у кого есть доступ к скриптам аккаунта
+const TG_CHAT_ID = '';         // например '-1001234567890'
 
 const REPORTS = [
   {
@@ -42,6 +47,7 @@ function main() {
   const ss = SpreadsheetApp.openByUrl(SPREADSHEET_URL);
   const multi = ACCOUNT_IDS.length > 0 && typeof AdsManagerApp !== 'undefined';
   const started = Date.now();
+  const errors = [];
 
   REPORTS.forEach(function (rep) {
     try {
@@ -71,10 +77,30 @@ function main() {
     } catch (e) {
       // ошибка одного отчёта не валит остальные
       Logger.log('ОШИБКА [' + rep.sheet + ']: ' + e.message);
+      errors.push(rep.sheet + ': ' + e.message);
     }
   });
 
   Logger.log('Готово за ' + Math.round((Date.now() - started) / 1000) + ' сек.');
+  if (errors.length) {
+    alert_('❌ Google Ads → Таблица: ошибок ' + errors.length + '\n' + SPREADSHEET_URL + '\n\n' + errors.join('\n'));
+    // запуск помечается в Google Ads как неудачный — видно в истории скриптов
+    throw new Error('Отчётов с ошибкой: ' + errors.length + '. ' + errors.join(' | ').slice(0, 500));
+  }
+}
+
+function alert_(text) {
+  text = String(text).slice(0, 4000);
+  if (ALERT_EMAIL) {
+    try { MailApp.sendEmail(ALERT_EMAIL, 'Google Ads → Таблица: ошибка выгрузки', text); }
+    catch (e) { Logger.log('Не удалось отправить письмо: ' + e.message); }
+  }
+  if (TG_BOT_TOKEN && TG_CHAT_ID) {
+    try {
+      UrlFetchApp.fetch('https://api.telegram.org/bot' + TG_BOT_TOKEN + '/sendMessage', {
+        method: 'post', payload: { chat_id: TG_CHAT_ID, text: text }, muteHttpExceptions: true });
+    } catch (e) { Logger.log('Не удалось отправить в Telegram: ' + e.message); }
+  }
 }
 
 function parseSelect_(q) {
@@ -135,7 +161,8 @@ function safeCell_(v) {
 
 /**
  * Запись в лист. Если задан период (range) и в отчёте есть колонка segments.date — строки за период заменяются,
- * остальная история остаётся. Пустой ответ не стирает лист; лист не очищается до записи.
+ * остальная история остаётся. Начало листа (строки старше периода) не перечитывается и не переписывается.
+ * Пустой ответ не стирает лист; лист не очищается до записи.
  * @return {'OK'|'EMPTY'}
  */
 function write_(ss, name, headers, rows, range) {
@@ -149,23 +176,34 @@ function write_(ss, name, headers, rows, range) {
   const upsert = !!range && headers.indexOf(dateName) >= 0;
   let hdr = headers.slice();
   let data = rows.map(function (r) { return hdr.map(function (_, i) { return r[i] === undefined || r[i] === null ? '' : r[i]; }); });
+  let skip = 0;   // строк в начале листа, которые остаются как есть
 
   if (upsert && hasData) {
-    const existing = sh.getRange(1, 1, oldRows, oldCols).getValues();
-    const oldHeaders = existing[0].map(String);
+    const oldHeaders = sh.getRange(1, 1, 1, oldCols).getValues()[0].map(String);
     const di = oldHeaders.indexOf(dateName);
     if (di < 0) throw new Error('На листе «' + name + '» нет колонки ' + dateName + ' — это не выгрузка скрипта. Уберите {DATES} из запроса или очистите лист.');
     const merged = oldHeaders.slice();
     hdr.forEach(function (h) { if (merged.indexOf(h) < 0) merged.push(h); });
+    const body = oldRows - 1;
+    if (merged.length === oldHeaders.length && body > 0) {
+      const dates = sh.getRange(2, di + 1, body, 1).getValues();
+      let prev = '';
+      while (skip < body) {
+        const d = cellDate_(dates[skip][0], tz);
+        if (d && d >= range.from && d >= prev) break;
+        if (!d || d < prev) { skip = 0; break; }
+        prev = d; skip++;
+      }
+    }
+    const rest = body - skip > 0 ? sh.getRange(2 + skip, 1, body - skip, oldCols).getValues() : [];
     const kept = [];
-    for (let i = 1; i < existing.length; i++) {
-      const row = existing[i];
+    rest.forEach(function (row) {
       const d = cellDate_(row[di], tz);
-      if (!d || (d >= range.from && d <= range.to)) continue;
+      if (!d || (d >= range.from && d <= range.to)) return;
       const out = merged.map(function (_, j) { return j < row.length && row[j] !== undefined ? row[j] : ''; });
       out[di] = d;
       kept.push(out);
-    }
+    });
     const map = merged.map(function (h) { return hdr.indexOf(h); });
     data = kept.concat(data.map(function (r) { return map.map(function (i) { return i < 0 ? '' : r[i]; }); }));
     hdr = merged;
@@ -178,7 +216,8 @@ function write_(ss, name, headers, rows, range) {
     }).map(function (o) { return o.r; });
   }
 
-  const width = hdr.length, total = data.length + 1;
+  const width = hdr.length, total = 1 + skip + data.length;
+  if (total * Math.max(width, oldCols) > 9500000) throw new Error('Лист «' + name + '» упрётся в лимит 10 млн ячеек — уменьшите days или уберите поля.');
   if (sh.getMaxRows() < total) sh.insertRowsAfter(sh.getMaxRows(), total - sh.getMaxRows());
   if (sh.getMaxColumns() < width) sh.insertColumnsAfter(sh.getMaxColumns(), width - sh.getMaxColumns());
   const idCol = hdr.map(isId_);
@@ -188,11 +227,11 @@ function write_(ss, name, headers, rows, range) {
   const CHUNK = 20000;
   for (let s0 = 0; s0 < data.length; s0 += CHUNK) {
     const chunk = data.slice(s0, s0 + CHUNK).map(function (r) { return r.map(function (v, i) { return idCol[i] ? v : safeCell_(v); }); });
-    sh.getRange(2 + s0, 1, chunk.length, width).setValues(chunk);
+    sh.getRange(2 + skip + s0, 1, chunk.length, width).setValues(chunk);
   }
   if (oldRows > total) sh.getRange(total + 1, 1, oldRows - total, Math.max(oldCols, width)).clearContent();
   if (oldCols > width) sh.getRange(1, width + 1, Math.max(total, oldRows), oldCols - width).clearContent();
-  if (upsert && data.length) sh.getRange(2, hdr.indexOf(dateName) + 1, data.length, 1).setNumberFormat('yyyy-mm-dd');
+  if (upsert && data.length) sh.getRange(2 + skip, hdr.indexOf(dateName) + 1, data.length, 1).setNumberFormat('yyyy-mm-dd');
   sh.getRange(1, 1, 1, width).setFontWeight('bold').setBackground('#f3f4f6');
   sh.setFrozenRows(1);
   return 'OK';
