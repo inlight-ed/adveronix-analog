@@ -4,13 +4,14 @@
  * Командная версия: замок от гонок, дедлайн внутри циклов, авто-докачка с защитой
  * от вечных повторов, ретраи по кодам площадок, Telegram-алерты, защита листов.
  *
- * Источники: META, TIKTOK, GA4, GSC, YANDEX_DIRECT, YANDEX_METRIKA, APPSFLYER, ADJUST, CALLRAIL, AIRTABLE, TYPEFORM.
+ * Источники: META, TIKTOK, GA4, GSC, YANDEX_DIRECT, YANDEX_METRIKA, APPSFLYER, ADJUST, CALLRAIL, AIRTABLE, TYPEFORM,
+ *            SA360, BIGQUERY, JDBC.
  * Google Ads — отдельный скрипт GoogleAds.js (запускается внутри кабинета).
  */
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.5';
+const VERSION = '2.6';
 
 const CONFIG_SHEET = 'Отчёты';
 const META_API_VERSION = 'v26.0';
@@ -72,8 +73,14 @@ const CONNECTORS = {
   ADJUST: adjust_,
   CALLRAIL: callRail_,
   AIRTABLE: airtable_,
-  TYPEFORM: typeform_
+  TYPEFORM: typeform_,
+  SA360: sa360_,
+  BIGQUERY: bigQuery_,
+  JDBC: jdbc_
 };
+
+// Источники, где колонка «Метрики / поля» — запрос целиком (SQL / язык запросов SA360), запятые не разбираются
+const SQL_SOURCES = { SA360: true, BIGQUERY: true, JDBC: true };
 
 // ===================== МЕНЮ =====================
 
@@ -92,6 +99,7 @@ function onOpen() {
       .addSeparator()
       .addItem('Статус подключений', 'oauthShowStatus')
       .addItem('Отключить…', 'oauthDisconnect'))
+    .addItem('Настроить подключение к базе (JDBC)', 'setupJdbcProfile')
     .addItem('Настроить Telegram-алерты', 'setupTelegramAlerts')
     .addSeparator()
     .addItem('Включить ежедневное обновление', 'enableDailyTrigger')
@@ -189,6 +197,44 @@ function tiktokExchangeCode() {
   PropertiesService.getScriptProperties().setProperty('TIKTOK_TOKEN', j.data.access_token);
   ui.alert('Токен TikTok сохранён.\n\nДоступные рекламные кабинеты (advertiser_id):\n' +
     ((j.data.advertiser_ids || []).join('\n') || '—'));
+}
+
+/** Подключение к внешней базе для источника JDBC. Хранится в свойствах скрипта под именем JDBC_<ИМЯ>. */
+function setupJdbcProfile() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  const nameR = ui.prompt('JDBC: имя подключения',
+    'Короткое имя латиницей, например PROD_PG.\nЕго указывают в колонке «ID аккаунта / ресурса».', ui.ButtonSet.OK_CANCEL);
+  if (nameR.getSelectedButton() !== ui.Button.OK) return;
+  const name = nameR.getResponseText().trim().toUpperCase();
+  if (!/^[A-Z0-9_]{2,40}$/.test(name)) { ui.alert('Имя: 2–40 символов — латиница, цифры, подчёркивание.'); return; }
+  const key = 'JDBC_' + name;
+  const cur = props.getProperty(key);
+  const urlR = ui.prompt('JDBC: строка подключения',
+    (cur ? 'Подключение уже задано. Пусто — оставить прежнюю строку, «-» — удалить подключение.\n\n' : '') +
+    'Примеры:\njdbc:postgresql://host:5432/db\njdbc:mysql://host:3306/db\njdbc:sqlserver://host:1433;databaseName=db\n\n' +
+    'Cloud SQL — по публичному IP инстанса, как обычный MySQL / PostgreSQL.', ui.ButtonSet.OK_CANCEL);
+  if (urlR.getSelectedButton() !== ui.Button.OK) return;
+  const url = urlR.getResponseText().trim();
+  if (url === '-') { props.deleteProperty(key); ui.alert('Удалено подключение: ' + name); return; }
+  let prof = {};
+  try { prof = cur ? JSON.parse(cur) : {}; } catch (ignore) {}
+  if (url) {
+    if (/^jdbc:google:/i.test(url)) { ui.alert('Строки jdbc:google:… не поддерживаются. Подключитесь к Cloud SQL по публичному IP: jdbc:mysql://IP:3306/db или jdbc:postgresql://IP:5432/db.'); return; }
+    if (!JDBC_URL.test(url)) { ui.alert('Строка должна начинаться с jdbc:mysql://, jdbc:postgresql://, jdbc:sqlserver:// или jdbc:oracle:thin:'); return; }
+    prof.url = url;
+  }
+  if (!prof.url) { ui.alert('Строка подключения обязательна.'); return; }
+  const userR = ui.prompt('JDBC: пользователь', 'Лучше отдельный пользователь только на чтение. Пусто — оставить прежнего.', ui.ButtonSet.OK_CANCEL);
+  if (userR.getSelectedButton() !== ui.Button.OK) return;
+  if (userR.getResponseText().trim()) prof.user = userR.getResponseText().trim();
+  const passR = ui.prompt('JDBC: пароль', 'Пусто — оставить прежний, «-» — очистить.', ui.ButtonSet.OK_CANCEL);
+  if (passR.getSelectedButton() !== ui.Button.OK) return;
+  const pv = passR.getResponseText().trim();
+  if (pv === '-') prof.password = ''; else if (pv) prof.password = pv;
+  props.setProperty(key, JSON.stringify(prof));
+  ui.alert('Сохранено подключение ' + name + '.\n\nПароль хранится в свойствах скрипта — его видит любой редактор таблицы. ' +
+    'Используйте пользователя базы только на чтение.\nБаза должна принимать подключения с адресов Google (см. README).');
 }
 
 function setupTelegramAlerts() {
@@ -363,7 +409,8 @@ function parseRow_(row) {
     to: period.to,
     level: String(row[COL.LEVEL - 1] || '').trim(),
     dims: splitList_(row[COL.DIMS - 1]),
-    metrics: splitList_(row[COL.METRICS - 1]),
+    metrics: SQL_SOURCES[source] ? [] : splitList_(row[COL.METRICS - 1]),
+    raw: String(row[COL.METRICS - 1] || '').trim(),   // для SA360 / BigQuery / JDBC — запрос целиком
     extra: extra,
     mode: mode
   };
@@ -850,6 +897,191 @@ function recordsToTableRaw_(objs, preferred) {
     rows: objs.map(o => headers.map(h => (o[h] === undefined || o[h] === null) ? '' : o[h])),
     textAll: true
   };
+}
+
+// ===================== SEARCH ADS 360 (Reporting API) =====================
+
+const SA360_API = 'https://searchads360.googleapis.com/v0/customers/';
+
+/**
+ * Запрос на языке SA360 (как GAQL) — в колонке «Метрики / поля» целиком; {DATES} подставляет период.
+ * Авторизация — ваш Google-аккаунт; Search Ads 360 Reporting API должен быть включён в проекте Google Cloud скрипта.
+ */
+function sa360_(c) {
+  const id = c.account.replace(/-/g, '');
+  if (!/^\d+$/.test(id)) throw new Error('Укажите customer id Search Ads 360 (цифры, можно с дефисами)');
+  if (!c.raw) throw new Error('Впишите запрос в колонку «Метрики / поля» целиком, например: SELECT segments.date, campaign.name, metrics.clicks FROM campaign WHERE {DATES}');
+  const query = c.raw.replace(/\{DATES\}/g, "segments.date BETWEEN '" + c.from + "' AND '" + c.to + "'");
+  const fields = parseSelect_(query);
+  const headers = fields.map(f => f.replace(/_micros$/, ''));
+  const rows = [];
+  let pageToken = '';
+  do {
+    checkTime_();
+    const body = { query: query };
+    if (pageToken) body.pageToken = pageToken;
+    const headersHttp = { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() };
+    if (c.extra.login_customer_id) headersHttp['login-customer-id'] = String(c.extra.login_customer_id).replace(/-/g, '');
+    const j = fetchJson_(SA360_API + id + '/searchAds360:search', {
+      method: 'post', contentType: 'application/json', payload: JSON.stringify(body), headers: headersHttp });
+    (j.results || []).forEach(r => {
+      rows.push(fields.map(f => {
+        const v = getPath_(r, f);
+        if (v === undefined || v === null) return '';
+        if (/micros$/.test(f)) return Number(v) / 1e6;
+        if (typeof v === 'object') return JSON.stringify(v);
+        return normalize_(f, String(v));
+      }));
+    });
+    pageToken = j.nextPageToken || '';
+  } while (pageToken);
+  const t = { headers: headers, rows: rows };
+  if (!/\{DATES\}/.test(c.raw)) t.replace = true;   // период не подставлен — снимок, без накопления по датам
+  return t;
+}
+
+function parseSelect_(q) {
+  const m = q.match(/select([\s\S]+?)\sfrom\s/i);
+  if (!m) throw new Error('Не найден SELECT … FROM в запросе');
+  return m[1].split(',').map(s => s.trim()).filter(Boolean);
+}
+
+function camel_(s) {
+  return s.replace(/_([a-z0-9])/g, (_, ch) => ch.toUpperCase());
+}
+
+/** campaign.bidding_strategy_type → r.campaign.biddingStrategyType (ответ API в camelCase). */
+function getPath_(row, field) {
+  return field.split('.').reduce((o, k) => (o === null || o === undefined) ? undefined : o[camel_(k)], row);
+}
+
+/**
+ * Период в SQL (BigQuery, JDBC): {FROM} и {TO} заменяются на '2026-10-01' (в кавычках).
+ * Без них запрос не знает о периоде — тогда выгрузка считается снимком и лист перезаписывается целиком,
+ * иначе накопление по датам задвоило бы строки вне периода.
+ */
+function sqlWithPeriod_(sql, c) {
+  const has = /\{(FROM|TO)\}/.test(sql);
+  return {
+    sql: sql.replace(/\{FROM\}/g, "'" + c.from + "'").replace(/\{TO\}/g, "'" + c.to + "'"),
+    snapshot: !has
+  };
+}
+
+// ===================== BIGQUERY =====================
+
+/** SQL — в колонке «Метрики / поля», ID — project id (в нём запускается и оплачивается запрос). */
+function bigQuery_(c) {
+  if (typeof BigQuery === 'undefined') {
+    throw new Error('Не подключён сервис BigQuery. Замените appsscript.json или: редактор скриптов → «Сервисы» (+) → BigQuery API');
+  }
+  if (!/^[a-z][a-z0-9-]{4,61}[a-z0-9]$/.test(c.account)) throw new Error('Укажите project id Google Cloud (например my-project-123)');
+  if (!c.raw) throw new Error('Впишите SQL в колонку «Метрики / поля» целиком');
+  const q = sqlWithPeriod_(c.raw, c);
+  const maxRows = Number(c.extra.max_rows || 100000);
+  const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
+
+  let res = BigQuery.Jobs.query({ query: q.sql, useLegacySql: false, maxResults: 10000, timeoutMs: 30000 }, c.account);
+  const ref = res.jobReference || {};
+  const opt = extraOpt => Object.assign({ maxResults: 10000, timeoutMs: 30000 }, ref.location ? { location: ref.location } : {}, extraOpt);
+  while (!res.jobComplete) {   // долгий запрос: ждём; не уложились в бюджет — строка продолжится через минуту
+    checkTime_();
+    Utilities.sleep(2000);
+    res = BigQuery.Jobs.getQueryResults(c.account, ref.jobId, opt({}));
+  }
+
+  const schema = (res.schema && res.schema.fields) || [];
+  const headers = schema.map(f => f.name);
+  const types = schema.map(f => f.type);
+  const rows = [];
+  const take = page => (page.rows || []).forEach(r => rows.push((r.f || []).map((cell, i) => bqCell_(cell.v, types[i], tz))));
+  take(res);
+  let pageToken = res.pageToken;
+  while (pageToken && rows.length < maxRows) {
+    checkTime_();
+    const p = BigQuery.Jobs.getQueryResults(c.account, ref.jobId, opt({ pageToken: pageToken }));
+    take(p);
+    pageToken = p.pageToken;
+  }
+  const t = { headers: headers, rows: rows.slice(0, maxRows) };
+  if (rows.length > maxRows || pageToken) t.warning = 'BigQuery: обрезано до ' + maxRows + ' строк (max_rows) — данные неполные';
+  if (q.snapshot) t.replace = true;
+  return t;
+}
+
+/** Значение BigQuery → ячейка. Целые длиннее 15 цифр остаются строкой (иначе Sheets потеряет точность). */
+function bqCell_(v, type, tz) {
+  if (v === null || v === undefined) return '';
+  const t = String(type || '').toUpperCase();
+  if (/^(INTEGER|INT64)$/.test(t)) return String(v).replace(/^-/, '').length > 15 ? String(v) : Number(v);
+  if (/^(FLOAT|FLOAT64|NUMERIC|BIGNUMERIC)$/.test(t)) return Number(v);
+  if (/^(BOOLEAN|BOOL)$/.test(t)) return v === true || v === 'true';
+  if (t === 'TIMESTAMP') return Utilities.formatDate(new Date(Number(v) * 1000), tz, 'yyyy-MM-dd HH:mm:ss');
+  if (t === 'DATETIME') return String(v).replace('T', ' ').slice(0, 19);
+  if (/^(RECORD|STRUCT)$/.test(t) || typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+
+// ===================== JDBC (MySQL, PostgreSQL, SQL Server, Oracle) =====================
+
+const JDBC_URL = /^jdbc:(mysql|postgresql|sqlserver|oracle:thin):\/?\/?[^\s]+$/;
+// java.sql.Types: целые, дробные, логические, даты
+const JDBC_INT = [-6, -5, 4, 5], JDBC_NUM = [2, 3, 6, 7, 8], JDBC_BOOL = [-7, 16], JDBC_DATE = [91], JDBC_TS = [93, 2014];
+
+/** ID — имя подключения из меню «Настроить подключение к базе (JDBC)», SQL — в колонке «Метрики / поля». */
+function jdbc_(c) {
+  if (typeof Jdbc === 'undefined') throw new Error('Сервис Jdbc недоступен в этом окружении');
+  const name = c.account.toUpperCase();
+  if (!/^[A-Z0-9_]{2,40}$/.test(name)) throw new Error('Укажите имя подключения JDBC (меню «📊 Коннектор» → «Настроить подключение к базе»)');
+  const raw = PropertiesService.getScriptProperties().getProperty('JDBC_' + name);
+  if (!raw) throw new Error('Не задано подключение ' + name + '. Меню «📊 Коннектор» → «Настроить подключение к базе».');
+  if (!c.raw) throw new Error('Впишите SQL в колонку «Метрики / поля» целиком');
+  // защита от случайного изменения данных; надёжная защита — пользователь базы только на чтение
+  if (!/^\s*(select|with)\b/i.test(c.raw)) throw new Error('JDBC: разрешены только запросы SELECT / WITH');
+  let prof;
+  try { prof = JSON.parse(raw); } catch (ignore) { throw new Error('Подключение ' + name + ' повреждено — задайте его заново.'); }
+  const q = sqlWithPeriod_(c.raw, c);
+  const maxRows = Number(c.extra.max_rows || 100000);
+
+  const conn = Jdbc.getConnection(prof.url, prof.user || '', prof.password || '');
+  try {
+    const stmt = conn.createStatement();
+    stmt.setMaxRows(maxRows + 1);   // +1 — чтобы заметить обрезку
+    const rs = stmt.executeQuery(q.sql);
+    const meta = rs.getMetaData();
+    const n = meta.getColumnCount();
+    const headers = [], types = [];
+    for (let i = 1; i <= n; i++) { headers.push(String(meta.getColumnLabel(i))); types.push(meta.getColumnType(i)); }
+    const rows = [];
+    let truncated = false;
+    while (rs.next()) {
+      if (rows.length >= maxRows) { truncated = true; break; }
+      if (rows.length % 1000 === 0) checkTime_();
+      const row = [];
+      for (let i = 1; i <= n; i++) row.push(jdbcCell_(rs.getString(i), types[i - 1]));
+      rows.push(row);
+    }
+    rs.close();
+    stmt.close();
+    const t = { headers: headers, rows: rows, textAll: true };
+    if (truncated) t.warning = 'JDBC: обрезано до ' + maxRows + ' строк (max_rows) — данные неполные';
+    if (q.snapshot) t.replace = true;
+    return t;
+  } finally {
+    try { conn.close(); } catch (ignore) {}
+  }
+}
+
+/** Значение из базы (строкой) → ячейка по типу колонки. Длинные целые и идентификаторы остаются строкой. */
+function jdbcCell_(s, type) {
+  if (s === null || s === undefined) return '';
+  s = String(s);
+  if (JDBC_INT.indexOf(type) >= 0) return s.replace(/^-/, '').length > 15 ? s : Number(s);
+  if (JDBC_NUM.indexOf(type) >= 0) return s.replace(/^-/, '').replace('.', '').length > 15 ? s : Number(s);
+  if (JDBC_BOOL.indexOf(type) >= 0) return /^(t|true|1)$/i.test(s);
+  if (JDBC_DATE.indexOf(type) >= 0) return s.slice(0, 10);
+  if (JDBC_TS.indexOf(type) >= 0) return s.replace('T', ' ').slice(0, 19);
+  return s;
 }
 
 // ===================== АВТООБНОВЛЕНИЕ =====================

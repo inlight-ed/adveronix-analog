@@ -6,6 +6,11 @@
         "userSymbol": "AnalyticsData",
         "serviceId": "analyticsdata",
         "version": "v1beta"
+      },
+      {
+        "userSymbol": "BigQuery",
+        "serviceId": "bigquery",
+        "version": "v2"
       }
     ]
   },
@@ -17,7 +22,9 @@
     "https://www.googleapis.com/auth/script.external_request",
     "https://www.googleapis.com/auth/script.scriptapp",
     "https://www.googleapis.com/auth/analytics.readonly",
-    "https://www.googleapis.com/auth/webmasters.readonly"
+    "https://www.googleapis.com/auth/webmasters.readonly",
+    "https://www.googleapis.com/auth/doubleclicksearch",
+    "https://www.googleapis.com/auth/bigquery.readonly"
   ],
   "urlFetchWhitelist": [
     "https://graph.facebook.com/",
@@ -26,6 +33,7 @@
     "https://api-metrika.yandex.net/",
     "https://oauth.yandex.ru/",
     "https://searchconsole.googleapis.com/",
+    "https://searchads360.googleapis.com/",
     "https://api.telegram.org/",
     "https://hq1.appsflyer.com/",
     "https://automate.adjust.com/",

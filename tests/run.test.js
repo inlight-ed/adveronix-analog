@@ -70,7 +70,7 @@ function makeEnv(extraGlobals = {}) {
   const env = {
     sheets, props, ui, routes: [], fetchLog: [], triggers: [], stateTokens: [], console,
     Utilities: {
-      formatDate: (d, tz, fmt) => d.toISOString().slice(0, 10),
+      formatDate: (d, tz, fmt) => (/HH:mm:ss/.test(fmt) ? d.toISOString().slice(0, 19).replace('T', ' ') : d.toISOString().slice(0, 10)),
       sleep: () => {}, getUuid: () => crypto.randomUUID(),
       parseCsv: (text) => text.split(/\r?\n/).filter((l) => l !== '').map((l) => {
         const out = []; let cur = '', q = false;
@@ -843,6 +843,146 @@ test('Новые источники доступны в листе настро�
   const env = makeEnv(); env.load('Code.gs');
   ['APPSFLYER', 'ADJUST', 'CALLRAIL', 'AIRTABLE', 'TYPEFORM'].forEach((src) =>
     assert.strictEqual(env.run(`parseRow_(['', '${src}', 'x', '', 'LAST_7_DAYS', '', '', '', '']).source`), src));
+});
+
+// ---------- v2.6 ----------
+test('SA360: запрос из ячейки с запятыми, {DATES}, страницы, micros, login-customer-id, токен Google', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.routes.push({ match: (u) => u.includes('searchads360.googleapis.com'), reply: (u, o) => {
+    const b = JSON.parse(o.payload);
+    return { body: b.pageToken
+      ? { results: [{ segments: { date: '2026-10-02' }, campaign: { id: '2', name: 'B' }, metrics: { clicks: '7', costMicros: '1500000' } }] }
+      : { results: [{ segments: { date: '2026-10-01' }, campaign: { id: '123456789012345678', name: '=SUM(1)' }, metrics: { clicks: '5', costMicros: '2500000' } }], nextPageToken: 'P2' } };
+  } });
+  const q = 'SELECT segments.date, campaign.id, campaign.name, metrics.clicks, metrics.cost_micros FROM campaign WHERE {DATES}';
+  const c = env.run(`parseRow_(['', 'SA360', '123-456-7890', '', '2026-10-01:2026-10-02', '', '', ${json(q)}, 'login_customer_id=111-222-3333'])`);
+  assert.strictEqual(c.raw, q); assert.strictEqual(c.metrics.length, 0);
+  const t = env.run(`sa360_(${json(JSON.parse(json(c)))})`.replace('"connector":{},', ''));
+  const f = env.fetchLog[0];
+  assert.strictEqual(f.url, 'https://searchads360.googleapis.com/v0/customers/1234567890/searchAds360:search');
+  assert.strictEqual(f.opts.headers.Authorization, 'Bearer GOOGLE_TOKEN');
+  assert.strictEqual(f.opts.headers['login-customer-id'], '1112223333');
+  assert.ok(JSON.parse(f.opts.payload).query.includes("segments.date BETWEEN '2026-10-01' AND '2026-10-02'"));
+  assert.ok(!('pageSize' in JSON.parse(f.opts.payload)));
+  assert.deepStrictEqual(JSON.parse(json(t.headers)), ['segments.date', 'campaign.id', 'campaign.name', 'metrics.clicks', 'metrics.cost']);
+  assert.deepStrictEqual(JSON.parse(json(t.rows)), [['2026-10-01', '123456789012345678', '=SUM(1)', 5, 2.5], ['2026-10-02', '2', 'B', 7, 1.5]]);
+  assert.ok(!t.replace);
+  env.run(`writeTable_('SA', ${json(t)}, {from:'2026-10-01',to:'2026-10-02'}, {mode:''})`);
+  assert.strictEqual(env.sheets.SA.data[1][2], '=SUM(1)');                  // формула записана текстом
+});
+
+function bqEnv() {
+  const env = makeEnv();
+  const calls = [];
+  env.BigQuery = { Jobs: {
+    query: (req, project) => { calls.push(['query', project, req]); return { jobComplete: false, jobReference: { jobId: 'J1', location: 'asia-southeast1' } }; },
+    getQueryResults: (project, jobId, opt) => {
+      calls.push(['get', project, jobId, opt]);
+      const schema = { fields: [{ name: 'date', type: 'DATE' }, { name: 'order_id', type: 'INT64' }, { name: 'revenue', type: 'NUMERIC' }, { name: 'paid', type: 'BOOL' }, { name: 'ts', type: 'TIMESTAMP' }, { name: 'sku', type: 'STRING' }] };
+      if (!opt.pageToken) return { jobComplete: true, schema, rows: [{ f: [{ v: '2026-10-01' }, { v: '1234567890123456789' }, { v: '10.5' }, { v: 'true' }, { v: '1.7912448E9' }, { v: '007' }] }], pageToken: 'N' };
+      return { jobComplete: true, schema, rows: [{ f: [{ v: '2026-10-02' }, { v: '42' }, { v: '3' }, { v: 'false' }, { v: null }, { v: '008' }] }] };
+    } } };
+  env.load('Code.gs');
+  return { env, calls };
+}
+
+test('BigQuery: {FROM}/{TO}, ожидание задания, location, страницы, типы, «007» — текст', () => {
+  const { env, calls } = bqEnv();
+  const sql = 'SELECT date, order_id, revenue, paid, ts, sku FROM `ds.orders` WHERE date BETWEEN {FROM} AND {TO}';
+  const t = env.run(`bigQuery_({account:'my-project-1', from:'2026-10-01', to:'2026-10-02', raw:${json(sql)}, extra:{}, dims:[], metrics:[]})`);
+  assert.strictEqual(calls[0][1], 'my-project-1');
+  assert.ok(calls[0][2].query.endsWith("BETWEEN '2026-10-01' AND '2026-10-02'"));
+  assert.strictEqual(calls[0][2].useLegacySql, false);
+  assert.ok(calls.slice(1).every((x) => x[0] === 'get' && x[2] === 'J1' && x[3].location === 'asia-southeast1'));
+  assert.strictEqual(calls[2][3].pageToken, 'N');
+  assert.deepStrictEqual(JSON.parse(json(t.rows[0])), ['2026-10-01', '1234567890123456789', 10.5, true, '2026-10-06 00:00:00', '007']);
+  assert.deepStrictEqual(JSON.parse(json(t.rows[1])), ['2026-10-02', 42, 3, false, '', '008']);
+  assert.ok(!t.replace && !t.warning);
+  env.run(`writeTable_('BQ', ${json(t)}, {from:'2026-10-01',to:'2026-10-02'}, {mode:''})`);
+  assert.strictEqual(env.sheets.BQ.data[1][5], '007');
+});
+
+test('BigQuery: без {FROM}/{TO} — снимок (перезапись), обрезка по max_rows — ⚠, неверный project id', () => {
+  const { env } = bqEnv();
+  const t = env.run(`bigQuery_({account:'my-project-1', from:'2026-10-01', to:'2026-10-02', raw:'SELECT * FROM t', extra:{max_rows:'1'}, dims:[], metrics:[]})`);
+  assert.strictEqual(t.replace, true);
+  assert.strictEqual(t.rows.length, 1);
+  assert.ok(/обрезано до 1/.test(t.warning));
+  assert.throws(() => env.run(`bigQuery_({account:'bad project', from:'2026-10-01', to:'2026-10-02', raw:'SELECT 1', extra:{}, dims:[], metrics:[]})`), /project id/);
+  // снимок: старые строки вне периода не остаются на листе
+  env.run(`writeTable_('S', {headers:['date','x'], rows:[['2026-01-01',1],['2026-10-01',2]]}, {from:'2026-10-01',to:'2026-10-02'}, {mode:''})`);
+  env.run(`writeTable_('S', ${json({ headers: ['date', 'x'], rows: [['2026-10-01', 3]], replace: true })}, {from:'2026-10-01',to:'2026-10-02'}, {mode:''})`);
+  assert.strictEqual(env.sheets.S.getLastRow(), 2);
+});
+
+function jdbcEnv(rowsData, types) {
+  const env = makeEnv();
+  const log = { closed: [] };
+  env.Jdbc = { getConnection: (url, user, pass) => {
+    log.conn = [url, user, pass];
+    return {
+      createStatement: () => ({
+        setMaxRows: (n) => { log.maxRows = n; },
+        executeQuery: (sql) => {
+          log.sql = sql; let i = -1;
+          return {
+            getMetaData: () => ({ getColumnCount: () => types.length, getColumnLabel: (k) => types[k - 1][0], getColumnType: (k) => types[k - 1][1] }),
+            next: () => ++i < rowsData.length, getString: (k) => rowsData[i][k - 1], close: () => log.closed.push('rs')
+          };
+        },
+        close: () => log.closed.push('stmt')
+      }),
+      close: () => log.closed.push('conn')
+    };
+  } };
+  env.load('Code.gs');
+  return { env, log };
+}
+
+test('JDBC: настройка подключения через меню, проверка строки, jdbc:google отклоняется', () => {
+  const { env } = jdbcEnv([], []);
+  env.ui.answers.push('prod_pg', 'jdbc:postgresql://10.0.0.1:5432/shop', 'reader', 'S3cret!');
+  env.run('setupJdbcProfile()');
+  assert.deepStrictEqual(JSON.parse(env.props.script.JDBC_PROD_PG), { url: 'jdbc:postgresql://10.0.0.1:5432/shop', user: 'reader', password: 'S3cret!' });
+  env.ui.answers.push('X1', 'jdbc:google:mysql://proj:region:inst/db');
+  env.run('setupJdbcProfile()');
+  assert.ok(!('JDBC_X1' in env.props.script));
+  assert.ok(/jdbc:google/.test(env.ui.alerts[env.ui.alerts.length - 1]));
+  env.ui.answers.push('X2', 'http://evil');
+  env.run('setupJdbcProfile()');
+  assert.ok(!('JDBC_X2' in env.props.script));
+  env.ui.answers.push('prod_pg', '-');                                        // удаление
+  env.run('setupJdbcProfile()');
+  assert.ok(!('JDBC_PROD_PG' in env.props.script));
+});
+
+test('JDBC: {FROM}/{TO}, типы колонок, только SELECT, обрезка, соединение закрывается', () => {
+  const types = [['date', 91], ['order_id', -5], ['amount', 3], ['paid', 16], ['created', 93], ['sku', 12]];
+  const data = [['2026-10-01', '9007199254740993', '10.50', 't', '2026-10-01 10:00:00.123', '007'], ['2026-10-02', '2', '-3', 'f', null, '008']];
+  const { env, log } = jdbcEnv(data, types);
+  env.props.script.JDBC_PROD = json({ url: 'jdbc:mysql://h:3306/db', user: 'u', password: 'p' });
+  const sql = 'SELECT d AS date FROM orders WHERE d BETWEEN {FROM} AND {TO}';
+  const t = env.run(`jdbc_({account:'prod', from:'2026-10-01', to:'2026-10-02', raw:${json(sql)}, extra:{}, dims:[], metrics:[]})`);
+  assert.deepStrictEqual(log.conn, ['jdbc:mysql://h:3306/db', 'u', 'p']);
+  assert.ok(log.sql.endsWith("BETWEEN '2026-10-01' AND '2026-10-02'"));
+  assert.deepStrictEqual(JSON.parse(json(t.rows)), [
+    ['2026-10-01', '9007199254740993', 10.5, true, '2026-10-01 10:00:00', '007'],
+    ['2026-10-02', 2, -3, false, '', '008']]);
+  assert.strictEqual(t.textAll, true); assert.ok(!t.replace && !t.warning);
+  assert.deepStrictEqual(log.closed, ['rs', 'stmt', 'conn']);
+  const t2 = env.run(`jdbc_({account:'prod', from:'2026-10-01', to:'2026-10-02', raw:'WITH x AS (SELECT 1) SELECT * FROM x', extra:{max_rows:'1'}, dims:[], metrics:[]})`);
+  assert.strictEqual(t2.rows.length, 1); assert.ok(/обрезано до 1/.test(t2.warning)); assert.strictEqual(t2.replace, true);
+  assert.strictEqual(log.maxRows, 2);
+  assert.throws(() => env.run(`jdbc_({account:'prod', from:'2026-10-01', to:'2026-10-02', raw:'DELETE FROM orders', extra:{}, dims:[], metrics:[]})`), /только запросы SELECT/);
+  assert.throws(() => env.run(`jdbc_({account:'nope', from:'2026-10-01', to:'2026-10-02', raw:'SELECT 1', extra:{}, dims:[], metrics:[]})`), /Не задано подключение NOPE/);
+});
+
+test('Манифест: сервис BigQuery и права SA360/BigQuery только на чтение', () => {
+  const m = JSON.parse(fs.readFileSync(path.join(ROOT, 'appsscript.json'), 'utf8'));
+  assert.ok(m.dependencies.enabledAdvancedServices.some((s) => s.userSymbol === 'BigQuery' && s.version === 'v2'));
+  assert.ok(m.oauthScopes.includes('https://www.googleapis.com/auth/bigquery.readonly'));
+  assert.ok(m.oauthScopes.includes('https://www.googleapis.com/auth/doubleclicksearch'));
+  assert.ok(!m.oauthScopes.includes('https://www.googleapis.com/auth/bigquery'));
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

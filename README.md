@@ -17,6 +17,9 @@
 | CallRail | API key | `Code.gs` в таблице |
 | Airtable | Personal Access Token | `Code.gs` в таблице |
 | Typeform | Personal Access Token | `Code.gs` в таблице |
+| Search Ads 360 | ваш Google-аккаунт | `Code.gs` в таблице |
+| BigQuery | ваш Google-аккаунт (SQL-запрос) | `Code.gs` в таблице |
+| MySQL, PostgreSQL, SQL Server, Oracle | JDBC: строка подключения, логин, пароль (SQL-запрос) | `Code.gs` в таблице |
 | Google Ads | встроенные «Скрипты Google Ads», без Developer Token | `GoogleAds.js` в кабинете Google Ads |
 
 **Возможности:** ежедневное автообновление, накопление истории по датам, несколько кабинетов в одном листе, докачка при нехватке времени, повторы при лимитах API, оповещения в Telegram, защита от формул в данных.
@@ -92,7 +95,7 @@ https://script.google.com/macros/d/<ID_СКРИПТА>/usercallback
 | Колонка | Что писать |
 |---|---|
 | Вкл | Галочка: строка участвует в обновлении |
-| Источник | `META`, `TIKTOK`, `GA4`, `GSC`, `YANDEX_DIRECT`, `YANDEX_METRIKA`, `APPSFLYER`, `ADJUST`, `CALLRAIL`, `AIRTABLE`, `TYPEFORM` |
+| Источник | `META`, `TIKTOK`, `GA4`, `GSC`, `YANDEX_DIRECT`, `YANDEX_METRIKA`, `APPSFLYER`, `ADJUST`, `CALLRAIL`, `AIRTABLE`, `TYPEFORM`, `SA360`, `BIGQUERY`, `JDBC` |
 | ID аккаунта / ресурса | Meta: `act_123…`; TikTok: `advertiser_id`; GA4: ID ресурса; GSC: `sc-domain:site.kz` или `https://site.kz/`; Директ: логин клиента (только для агентских аккаунтов, иначе пусто); Метрика: номер счётчика |
 | Лист для данных | Куда писать. Пусто — по названию источника |
 | Период | `YESTERDAY`, `TODAY`, `LAST_7_DAYS`, `LAST_N_DAYS`, `THIS_MONTH`, `LAST_MONTH`, `THIS_YEAR`, диапазон `2026-01-01:2026-01-31` или `2026-01-01:` (по вчера) |
@@ -126,6 +129,23 @@ https://script.google.com/macros/d/<ID_СКРИПТА>/usercallback
 - **Adjust**: `ad_spend_mode=network`, фильтры `country__in=kz,ru` и другие параметры Report Service — через «Доп. параметры».
 - Ответы форм и записи Airtable пишутся как текст: «007» или «050000» не превратятся в числа.
 
+### Search Ads 360, BigQuery, базы данных (JDBC)
+
+У этих источников в колонке **«Метрики / поля» пишется запрос целиком** — запятые внутри него не разбираются.
+
+| Источник | ID аккаунта / ресурса | «Метрики / поля» | Период |
+|---|---|---|---|
+| `SA360` | customer id (`123-456-7890`) | запрос SA360, например `SELECT segments.date, campaign.name, metrics.clicks, metrics.cost_micros FROM campaign WHERE {DATES}` | `{DATES}` → `segments.date BETWEEN …`; для менеджерского аккаунта — `login_customer_id=…` в «Доп. параметрах» |
+| `BIGQUERY` | project id Google Cloud (в нём запускается и **оплачивается** запрос) | SQL (Standard SQL) | `{FROM}` и `{TO}` → `'2026-10-01'` |
+| `JDBC` | имя подключения из меню **📊 Коннектор → Настроить подключение к базе** | SQL, только `SELECT` / `WITH` | `{FROM}` и `{TO}` → `'2026-10-01'` |
+
+- **Чтобы история копилась**, назовите колонку даты `date` (`… AS date`) и ограничьте запрос периодом (`WHERE day BETWEEN {FROM} AND {TO}`). Без `{FROM}`/`{TO}` (или `{DATES}` у SA360) выгрузка считается снимком и лист каждый раз перезаписывается целиком — иначе строки вне периода задвоились бы.
+- `max_rows=100000` в «Доп. параметрах» ограничивает число строк (BigQuery, JDBC); при обрезке статус покажет ⚠.
+- **SA360** требует своего проекта Google Cloud с включённым **Search Ads 360 Reporting API** (см. «Решение проблем»).
+- **BigQuery** платный сверх бесплатной квоты (1 ТБ обработанных данных в месяц на проект). Выбирайте только нужные колонки и фильтруйте по дате партиций.
+- **JDBC:** база должна принимать подключения с адресов Google (диапазоны Apps Script опубликованы в документации Google). Cloud SQL — по публичному IP как обычный MySQL / PostgreSQL; строки `jdbc:google:…` не поддерживаются. **Заведите пользователя базы только на чтение**: пароль хранится в свойствах скрипта и виден редакторам таблицы, а SQL в ячейке может поменять любой редактор.
+- Текстовые значения из BigQuery и баз пишутся как текст («007» не станет числом); целые длиннее 15 цифр — тоже текстом, чтобы не потерять точность.
+
 ## Как пишутся данные
 
 - **История накапливается.** Если в отчёте есть колонка даты (`date`, `Date`, `date_start`, `stat_time_day`, `segments.date`), каждый прогон заменяет только строки за свой период, остальное остаётся. Строки сортируются по дате.
@@ -140,8 +160,10 @@ https://script.google.com/macros/d/<ID_СКРИПТА>/usercallback
 
 | Ошибка | Что делать |
 |---|---|
-| GSC или GA4: «… API has not been used in project … or it is disabled» | Скрипт работает в служебном проекте Google Cloud, где API выключены. Создайте свой проект в console.cloud.google.com, включите **Google Search Console API** и **Google Analytics Data API**, настройте экран согласия OAuth (для Google Workspace — тип Internal; для обычного аккаунта — External и опубликуйте приложение). Затем Apps Script → **Настройки проекта → Проект Google Cloud → Изменить проект** → номер проекта. |
+| GSC, GA4, SA360 или BigQuery: «… API has not been used in project … or it is disabled» | Скрипт работает в служебном проекте Google Cloud, где API выключены. Создайте свой проект в console.cloud.google.com, включите нужные API — **Google Search Console API**, **Google Analytics Data API**, **Search Ads 360 Reporting API**, **BigQuery API**, настройте экран согласия OAuth (для Google Workspace — тип Internal; для обычного аккаунта — External и опубликуйте приложение). Затем Apps Script → **Настройки проекта → Проект Google Cloud → Изменить проект** → номер проекта. |
 | GA4: «AnalyticsData is not defined» / «Не подключён сервис AnalyticsData» | Манифест не заменён. Замените `appsscript.json` или добавьте вручную: редактор скриптов → **Сервисы (+)** → Google Analytics Data API. |
+| JDBC: «Failed to establish a database connection» | База не принимает подключения с адресов Google или неверны хост, порт, логин. Разрешите адреса Apps Script в firewall базы; для Cloud SQL — Authorized networks. |
+| После обновления до v2.6 Google снова просит разрешения | Добавлены права на чтение Search Ads 360 и BigQuery. Подтвердите — это один раз для каждого пользователя. |
 | Директ: ошибка 58 | Не одобрена заявка на доступ к API — см. «Яндекс Директ: заявка на доступ к API». |
 | Директ: ошибка 53 | Неверный или истёкший токен. Войдите через OAuth заново или введите новый токен. |
 | Meta: «слишком большой запрос» | Сократите период, уберите разбивки или часть полей; для итогов без разбивки по дням — `time_increment=all_days` в «Доп. параметрах». |
