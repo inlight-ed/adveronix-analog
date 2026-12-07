@@ -26,6 +26,11 @@
     "https://api-metrika.yandex.net/",
     "https://oauth.yandex.ru/",
     "https://searchconsole.googleapis.com/",
-    "https://api.telegram.org/"
+    "https://api.telegram.org/",
+    "https://hq1.appsflyer.com/",
+    "https://automate.adjust.com/",
+    "https://api.callrail.com/",
+    "https://api.airtable.com/",
+    "https://api.typeform.com/"
   ]
 }

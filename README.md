@@ -12,6 +12,11 @@
 | Google Search Console | ваш Google-аккаунт | `Code.gs` в таблице |
 | Яндекс Директ | OAuth или токен | `Code.gs` в таблице |
 | Яндекс Метрика | OAuth или токен (общий с Директом) | `Code.gs` в таблице |
+| AppsFlyer | API token V2 | `Code.gs` в таблице |
+| Adjust | API token | `Code.gs` в таблице |
+| CallRail | API key | `Code.gs` в таблице |
+| Airtable | Personal Access Token | `Code.gs` в таблице |
+| Typeform | Personal Access Token | `Code.gs` в таблице |
 | Google Ads | встроенные «Скрипты Google Ads», без Developer Token | `GoogleAds.js` в кабинете Google Ads |
 
 **Возможности:** ежедневное автообновление, накопление истории по датам, несколько кабинетов в одном листе, докачка при нехватке времени, повторы при лимитах API, оповещения в Telegram, защита от формул в данных.
@@ -87,7 +92,7 @@ https://script.google.com/macros/d/<ID_СКРИПТА>/usercallback
 | Колонка | Что писать |
 |---|---|
 | Вкл | Галочка: строка участвует в обновлении |
-| Источник | `META`, `TIKTOK`, `GA4`, `GSC`, `YANDEX_DIRECT`, `YANDEX_METRIKA` |
+| Источник | `META`, `TIKTOK`, `GA4`, `GSC`, `YANDEX_DIRECT`, `YANDEX_METRIKA`, `APPSFLYER`, `ADJUST`, `CALLRAIL`, `AIRTABLE`, `TYPEFORM` |
 | ID аккаунта / ресурса | Meta: `act_123…`; TikTok: `advertiser_id`; GA4: ID ресурса; GSC: `sc-domain:site.kz` или `https://site.kz/`; Директ: логин клиента (только для агентских аккаунтов, иначе пусто); Метрика: номер счётчика |
 | Лист для данных | Куда писать. Пусто — по названию источника |
 | Период | `YESTERDAY`, `TODAY`, `LAST_7_DAYS`, `LAST_N_DAYS`, `THIS_MONTH`, `LAST_MONTH`, `THIS_YEAR`, диапазон `2026-01-01:2026-01-31` или `2026-01-01:` (по вчера) |
@@ -103,6 +108,23 @@ https://script.google.com/macros/d/<ID_СКРИПТА>/usercallback
 - Директ: `vat=YES` (с НДС), `goals=123,456` (цели), `attribution=LSC` (модели атрибуции).
 - Meta: любые параметры Insights API, например `time_increment=monthly`, `action_attribution_windows=["7d_click"]`.
 - TikTok, Метрика: любые параметры API передаются как есть.
+
+### AppsFlyer, Adjust, CallRail, Airtable, Typeform
+
+Токены вводятся через **📊 Коннектор → Ввести токены доступа** (скрипт спросит номер токена). OAuth у этих источников нет.
+
+| Источник | ID аккаунта / ресурса | Уровень / тип отчёта | Разбивки и метрики | Где взять токен |
+|---|---|---|---|---|
+| `APPSFLYER` | app id: `id123456789` (iOS) или `com.company.app` (Android) | тип отчёта Pull API: `partners_by_date_report` (по умолчанию), `geo_by_date_report`, `daily_report` и др. | не задаются — колонки приходят из отчёта и приводятся к виду `media_source_pid` | AppsFlyer → Security Center → API tokens → **V2** |
+| `ADJUST` | app token (несколько — через запятую); пусто — все приложения | — | разбивки: `day` (дата), `partner_name`, `campaign`, `country`, `os_name`…; метрики: `installs`, `clicks`, `impressions`, `sessions`, `cost`… | Adjust → Account settings → API token |
+| `CALLRAIL` | ID аккаунта (`ACC…` или числовой) | — | не задаются: выгружаются звонки, дата — из `start_time` | CallRail → Settings → API keys |
+| `AIRTABLE` | base id (`app…`) | имя или id таблицы | разбивки = список полей (пусто — все) | airtable.com/create/tokens → scope `data.records:read` и доступ к базе |
+| `TYPEFORM` | form id | — | не задаются: колонки — `ref` вопросов, дата — из `submitted_at` | Typeform → Account → Personal tokens → scope `responses:read` |
+
+- **Airtable — снимок таблицы**: период не используется, лист перезаписывается целиком при каждом прогоне (записи меняются задним числом, иначе были бы дубли). Дата берётся из `createdTime` или из поля, заданного в `date_field=Поле`. Другие параметры: `view=Grid view`, `filterByFormula=…`.
+- **Typeform** фильтрует ответы по дате отправки (UTC). Параметры API (`completed=false`, `query=…`) передаются через «Доп. параметры». Аккаунты в ЕС используют другой адрес API (`api.eu.typeform.com`) — сейчас не поддерживается.
+- **Adjust**: `ad_spend_mode=network`, фильтры `country__in=kz,ru` и другие параметры Report Service — через «Доп. параметры».
+- Ответы форм и записи Airtable пишутся как текст: «007» или «050000» не превратятся в числа.
 
 ## Как пишутся данные
 

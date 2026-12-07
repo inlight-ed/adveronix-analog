@@ -4,13 +4,13 @@
  * Командная версия: замок от гонок, дедлайн внутри циклов, авто-докачка с защитой
  * от вечных повторов, ретраи по кодам площадок, Telegram-алерты, защита листов.
  *
- * Источники: META, TIKTOK, GA4, GSC, YANDEX_DIRECT, YANDEX_METRIKA.
+ * Источники: META, TIKTOK, GA4, GSC, YANDEX_DIRECT, YANDEX_METRIKA, APPSFLYER, ADJUST, CALLRAIL, AIRTABLE, TYPEFORM.
  * Google Ads — отдельный скрипт GoogleAds.js (запускается внутри кабинета).
  */
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.4';
+const VERSION = '2.5';
 
 const CONFIG_SHEET = 'Отчёты';
 const META_API_VERSION = 'v26.0';
@@ -41,7 +41,12 @@ const COL = { ON: 1, SOURCE: 2, ACCOUNT: 3, SHEET: 4, PERIOD: 5, LEVEL: 6, DIMS:
 const TOKEN_KEYS = {
   META_TOKEN: 'Meta (Facebook / Instagram) — токен доступа',
   TIKTOK_TOKEN: 'TikTok — Access Token',
-  YANDEX_TOKEN: 'Яндекс — OAuth-токен (общий для Директа и Метрики)'
+  YANDEX_TOKEN: 'Яндекс — OAuth-токен (общий для Директа и Метрики)',
+  APPSFLYER_TOKEN: 'AppsFlyer — API token V2 (Pull API)',
+  ADJUST_TOKEN: 'Adjust — API token (Report Service)',
+  CALLRAIL_TOKEN: 'CallRail — API key (v3)',
+  AIRTABLE_TOKEN: 'Airtable — Personal Access Token',
+  TYPEFORM_TOKEN: 'Typeform — Personal Access Token'
 };
 
 // Токен-ключ → OAuth-провайдер. OAuth-токен имеет приоритет над введённым вручную.
@@ -62,7 +67,12 @@ const CONNECTORS = {
   GA4: ga4_,
   GSC: searchConsole_,
   YANDEX_DIRECT: yandexDirect_,
-  YANDEX_METRIKA: yandexMetrika_
+  YANDEX_METRIKA: yandexMetrika_,
+  APPSFLYER: appsFlyer_,
+  ADJUST: adjust_,
+  CALLRAIL: callRail_,
+  AIRTABLE: airtable_,
+  TYPEFORM: typeform_
 };
 
 // ===================== МЕНЮ =====================
@@ -140,18 +150,26 @@ function setupConfigSheet() {
 function setTokens() {
   const ui = SpreadsheetApp.getUi();
   const props = PropertiesService.getScriptProperties();
-  for (const key of Object.keys(TOKEN_KEYS)) {
+  const keys = Object.keys(TOKEN_KEYS);
+  const list = keys.map((k, i) => (i + 1) + '. ' + TOKEN_KEYS[k] +
+    (props.getProperty(k) ? '  [задан …' + props.getProperty(k).slice(-4) + ']' : '  [не задан]')).join('\n');
+  const pick = ui.prompt('Токены доступа',
+    'Какой токен задать? Введите номер (0 — все по очереди).\n\n' + list, ui.ButtonSet.OK_CANCEL);
+  if (pick.getSelectedButton() !== ui.Button.OK) return;
+  const n = parseInt(pick.getResponseText(), 10);
+  const chosen = n === 0 ? keys : (n >= 1 && n <= keys.length ? [keys[n - 1]] : null);
+  if (!chosen) { ui.alert('Не понял номер. Введите 1–' + keys.length + ' или 0.'); return; }
+  for (const key of chosen) {
     const current = props.getProperty(key);
     const status = current ? 'сейчас задан (…' + current.slice(-4) + ')' : 'сейчас не задан';
     const r = ui.prompt(TOKEN_KEYS[key],
-      status + '\n\nВставьте новый токен. Пусто — оставить как есть, «-» — удалить.',
-      ui.ButtonSet.OK_CANCEL);
+      status + '\n\nВставьте новый токен. Пусто — оставить как есть, «-» — удалить.', ui.ButtonSet.OK_CANCEL);
     if (r.getSelectedButton() !== ui.Button.OK) return;
     const val = r.getResponseText().trim();
     if (val === '-') props.deleteProperty(key);
     else if (val) props.setProperty(key, val);
   }
-  ui.alert('Токены сохранены в свойствах скрипта (в ячейках таблицы они не видны).');
+  ui.alert('Готово. Токены хранятся в свойствах скрипта (в ячейках таблицы их не видно).');
 }
 
 function tiktokExchangeCode() {
@@ -641,6 +659,199 @@ function yandexMetrika_(c) {
   return { headers: headers, rows: rows };
 }
 
+// ===================== APPSFLYER (Pull API, агрегированные отчёты, CSV) =====================
+
+const APPSFLYER_API = 'https://hq1.appsflyer.com/api/agg-data/export/app/';
+
+function appsFlyer_(c) {
+  const token = getToken_('APPSFLYER_TOKEN');
+  if (!c.account) throw new Error('Укажите app id AppsFlyer: id123456789 (iOS) или com.company.app (Android)');
+  const report = c.level || 'partners_by_date_report';
+  if (!/^[a-z_]+$/.test(report)) throw new Error('Тип отчёта AppsFlyer: partners_by_date_report, geo_by_date_report, daily_report…');
+  const params = Object.assign({ from: c.from, to: c.to }, c.extra);
+  const url = APPSFLYER_API + encodeURIComponent(c.account) + '/' + report + '/v5?' + qs_(params);
+  const rows = Utilities.parseCsv(fetchText_(url, { headers: { Authorization: 'Bearer ' + token } }));
+  if (rows.length < 2) return { headers: ['date'], rows: [] };   // пусто или «No data available»
+  const headers = rows[0].map(snake_);                         // «Media Source (pid)» → media_source_pid
+  return {
+    headers: headers,
+    rows: rows.slice(1).filter(r => r.some(v => v !== ''))
+      .map(r => headers.map((h, i) => normalize_(h, r[i] === undefined ? '' : r[i])))
+  };
+}
+
+/** «Media Source (pid)» → media_source_pid, «Date» → date. */
+function snake_(h) {
+  return String(h).trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+}
+
+/** GET с повторами при лимитах, возвращает текст ответа (CSV). */
+function fetchText_(url, options) {
+  const opt = Object.assign({ muteHttpExceptions: true }, options || {});
+  for (let attempt = 0; attempt < 4; attempt++) {
+    checkTime_();
+    const resp = UrlFetchApp.fetch(url, opt);
+    const code = resp.getResponseCode();
+    const text = resp.getContentText();
+    if (code === 429 || code >= 500) {
+      if (attempt < 3) Utilities.sleep(2000 * Math.pow(2, attempt));
+      continue;
+    }
+    if (code >= 400) throw new Error('HTTP ' + code + ': ' + text.slice(0, 300));
+    return text;
+  }
+  throw new Error('Сервис перегружен или недоступен (несколько повторов подряд). Попробуйте позже.');
+}
+
+// ===================== ADJUST (Report Service API) =====================
+
+const ADJUST_API = 'https://automate.adjust.com/reports-service/report';
+
+function adjust_(c) {
+  const token = getToken_('ADJUST_TOKEN');
+  // дата в Adjust — измерение day; в таблице она становится колонкой date (история по датам)
+  const dims = (c.dims.length ? c.dims : ['day', 'partner_name', 'campaign']).map(d => d === 'date' ? 'day' : d);
+  const metrics = c.metrics.length ? c.metrics : ['installs', 'clicks', 'impressions', 'sessions'];
+  const params = Object.assign({
+    dimensions: dims.join(','),
+    metrics: metrics.join(','),
+    date_period: c.from + ':' + c.to,
+    format_dates: 'false'   // даты в ISO: 2026-10-01
+  }, c.extra);
+  if (c.account) params.app_token__in = c.account.replace(/\s+/g, '');
+  const j = fetchJson_(ADJUST_API + '?' + qs_(params), { headers: { Authorization: 'Bearer ' + token } });
+  const list = j.rows || [];
+  const headers = uniq_(dims.concat(metrics)).map(h => h === 'day' ? 'date' : h);
+  const keys = uniq_(dims.concat(metrics));
+  return { headers: headers, rows: list.map(r => keys.map((k, i) => normalize_(headers[i], r[k] === undefined || r[k] === null ? '' : String(r[k])))) };
+}
+
+// ===================== CALLRAIL (звонки) =====================
+
+const CALLRAIL_API = 'https://api.callrail.com/v3/a/';
+
+function callRail_(c) {
+  const token = getToken_('CALLRAIL_TOKEN');
+  if (!/^[A-Za-z0-9]+$/.test(c.account)) throw new Error('Укажите ID аккаунта CallRail (вида ACC… или числовой)');
+  const objs = [];
+  let page = 1, totalPages = 1;
+  do {
+    checkTime_();
+    const params = Object.assign({ start_date: c.from, end_date: c.to, page: String(page), per_page: '250' }, c.extra);
+    const j = fetchJson_(CALLRAIL_API + c.account + '/calls.json?' + qs_(params),
+      { headers: { Authorization: 'Token token=' + token } });
+    (j.calls || []).forEach(call => {
+      // дата звонка — из start_time (в поясе аккаунта CallRail, как и фильтр start_date/end_date)
+      const o = { date: String(call.start_time || '').slice(0, 10) };
+      Object.keys(call).forEach(k => {
+        const v = call[k];
+        o[k] = (v !== null && typeof v === 'object') ? JSON.stringify(v) : (v === null || v === undefined ? '' : v);
+      });
+      objs.push(o);
+    });
+    totalPages = Number(j.total_pages || 1);
+    page++;
+  } while (page <= totalPages);
+  return recordsToTable_(objs, ['date', 'id', 'start_time', 'source', 'customer_name', 'customer_phone_number',
+    'tracking_phone_number', 'direction', 'answered', 'duration']);
+}
+
+// ===================== AIRTABLE (снимок таблицы) =====================
+
+const AIRTABLE_API = 'https://api.airtable.com/v0/';
+
+/** Airtable — база данных, а не статистика: каждый прогон выгружает таблицу целиком (период не используется). */
+function airtable_(c) {
+  const token = getToken_('AIRTABLE_TOKEN');
+  if (!/^app[A-Za-z0-9]+$/.test(c.account)) throw new Error('Укажите base id Airtable (app…)');
+  if (!c.level) throw new Error('Укажите имя или id таблицы Airtable в колонке «Уровень / тип отчёта»');
+  const extra = Object.assign({}, c.extra);
+  const dateField = extra.date_field;   // служебный параметр — в API не передаётся
+  delete extra.date_field;
+  const objs = [];
+  let offset = '';
+  do {
+    checkTime_();
+    const params = Object.assign({ pageSize: '100' }, extra);
+    if (offset) params.offset = offset;
+    // список полей Airtable принимает только как повторяющийся параметр fields[]
+    const fields = c.dims.map(f => '&' + encodeURIComponent('fields[]') + '=' + encodeURIComponent(f)).join('');
+    const j = fetchJson_(AIRTABLE_API + c.account + '/' + encodeURIComponent(c.level) + '?' + qs_(params) + fields,
+      { headers: { Authorization: 'Bearer ' + token } });
+    (j.records || []).forEach(rec => {
+      const f = rec.fields || {};
+      const dv = dateField ? f[dateField] : rec.createdTime;
+      const o = { date: dv ? String(dv).slice(0, 10) : '', id: rec.id };
+      Object.keys(f).forEach(k => {
+        const v = f[k];
+        o[k] = (v !== null && typeof v === 'object') ? JSON.stringify(v) : (v === null || v === undefined ? '' : v);
+      });
+      objs.push(o);
+    });
+    offset = j.offset || '';
+  } while (offset);
+  const t = recordsToTableRaw_(objs, ['date', 'id']);
+  t.replace = true;   // снимок: записи меняются задним числом, накопление по датам задвоило бы их
+  return t;
+}
+
+// ===================== TYPEFORM (ответы форм) =====================
+
+const TYPEFORM_API = 'https://api.typeform.com/forms/';
+
+function typeform_(c) {
+  const token = getToken_('TYPEFORM_TOKEN');
+  if (!c.account) throw new Error('Укажите form id Typeform');
+  const objs = [];
+  let before = '';
+  for (let guard = 0; guard < 200; guard++) {
+    checkTime_();
+    const params = Object.assign({
+      page_size: '1000',
+      since: c.from + 'T00:00:00Z',
+      until: c.to + 'T23:59:59Z'
+    }, c.extra);
+    if (before) params.before = before;   // ответы идут от новых к старым: следующая страница — старше последнего токена
+    const j = fetchJson_(TYPEFORM_API + encodeURIComponent(c.account) + '/responses?' + qs_(params),
+      { headers: { Authorization: 'Bearer ' + token } });
+    const items = j.items || [];
+    items.forEach(it => {
+      const o = {
+        date: String(it.submitted_at || it.landed_at || '').slice(0, 10),
+        token: it.token,
+        submitted_at: it.submitted_at || ''
+      };
+      (it.answers || []).forEach(a => {
+        const key = (a.field && (a.field.ref || a.field.id)) || 'field';
+        let v = '';
+        if (a.type === 'choice') v = a.choice && (a.choice.label || a.choice.other);
+        else if (a.type === 'choices') v = ((a.choices && a.choices.labels) || []).join(', ');
+        else if (a.type === 'date') v = a.date ? String(a.date).slice(0, 10) : '';
+        else if (a[a.type] !== undefined) v = (typeof a[a.type] === 'object') ? JSON.stringify(a[a.type]) : a[a.type];
+        o[key] = (v === undefined || v === null) ? '' : v;
+      });
+      objs.push(o);
+    });
+    if (items.length < 1000) break;
+    before = items[items.length - 1].token;
+  }
+  return recordsToTableRaw_(objs, ['date', 'token', 'submitted_at']);
+}
+
+/** Как recordsToTable_, но без приведения типов: строки остаются текстом («007» не станет числом). */
+function recordsToTableRaw_(objs, preferred) {
+  const headers = [];
+  const seen = {};
+  const add = k => { if (!seen[k]) { seen[k] = true; headers.push(k); } };
+  (preferred || []).forEach(add);
+  objs.forEach(o => Object.keys(o).forEach(add));
+  return {
+    headers: headers,
+    rows: objs.map(o => headers.map(h => (o[h] === undefined || o[h] === null) ? '' : o[h])),
+    textAll: true
+  };
+}
+
 // ===================== АВТООБНОВЛЕНИЕ =====================
 
 function enableDailyTrigger() {
@@ -979,7 +1190,7 @@ function writeTable_(name, table, range, cfg) {
   if (name === CONFIG_SHEET) throw new Error('Нельзя писать данные в лист настроек');
   const sh = ss.getSheetByName(name) || ss.insertSheet(name);
   const tz = ss.getSpreadsheetTimeZone();
-  const mode = (cfg && cfg.mode) || '';
+  const mode = (cfg && cfg.mode) || (table.replace ? 'replace' : '');   // источник-снимок (Airtable) — перезапись
   const key = (cfg && cfg.sharedKey) || '';   // непусто → лист общий для нескольких строк настроек
 
   let headers = table.headers.slice();
@@ -1064,7 +1275,8 @@ function writeTable_(name, table, range, cfg) {
   if (sh.getMaxColumns() < width) sh.insertColumnsAfter(sh.getMaxColumns(), width - sh.getMaxColumns());
 
   const idCol = headers.map(h => h === ACCOUNT_HEADER || isIdField_(h));
-  const textCol = headers.map(h => isTextField_(h));
+  // textAll — записи Airtable/Typeform: все строки как текст, кроме даты (остаётся датой для истории)
+  const textCol = headers.map(h => (table.textAll && !DATE_HEADER.test(String(h))) || isTextField_(h));
   idCol.forEach((isId, i) => { if (isId) sh.getRange(1, i + 1, total, 1).setNumberFormat('@'); });
 
   sh.getRange(1, 1, 1, width).setValues([headers]);
@@ -1126,7 +1338,7 @@ function isIdField_(h) {
 
 /** Текстовые разбивки (названия, запросы, страницы): не превращаем в числа — «007» и «2024» остаются как есть. */
 function isTextField_(h) {
-  return /(^|[._:a-z])(query|page|keyword|search_?term|criterion|name|url|path|title|landing_?page|campaign|source|medium|term|content)$/i.test(String(h));
+  return /(^|[._:a-z])(query|page|keyword|search_?term|criterion|name|url|path|title|landing_?page|campaign|source|medium|term|content|agency|partner|partner_name|geo|tracker|network|adgroup|creative|country|phone|phone_number|direction|status|currency|platform|channel)$/i.test(String(h));
 }
 
 function normalize_(header, v) {

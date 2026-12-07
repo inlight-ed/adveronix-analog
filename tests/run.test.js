@@ -72,6 +72,15 @@ function makeEnv(extraGlobals = {}) {
     Utilities: {
       formatDate: (d, tz, fmt) => d.toISOString().slice(0, 10),
       sleep: () => {}, getUuid: () => crypto.randomUUID(),
+      parseCsv: (text) => text.split(/\r?\n/).filter((l) => l !== '').map((l) => {
+        const out = []; let cur = '', q = false;
+        for (let i = 0; i < l.length; i++) {
+          const ch = l[i];
+          if (q) { if (ch === '"' && l[i + 1] === '"') { cur += '"'; i++; } else if (ch === '"') q = false; else cur += ch; }
+          else if (ch === '"') q = true; else if (ch === ',') { out.push(cur); cur = ''; } else cur += ch;
+        }
+        out.push(cur); return out;
+      }),
       DigestAlgorithm: { SHA_256: 'sha256' }, Charset: { UTF_8: 'utf8' },
       computeDigest: (alg, str) => Array.from(crypto.createHash(alg).update(str, 'utf8').digest()).map((b) => (b > 127 ? b - 256 : b))
     },
@@ -689,6 +698,151 @@ test('.claspignore исключает файлы, которые сломают 
   const ign = fs.readFileSync(path.join(ROOT, '.claspignore'), 'utf8').split('\n').map((x) => x.trim());
   ['GoogleAds.js', 'tests/**', '.github/**'].forEach((x) => assert.ok(ign.includes(x), x));
   assert.ok(!ign.includes('Code.gs') && !ign.includes('appsscript.json'));
+});
+
+// ---------- v2.5 ----------
+test('AppsFlyer: CSV → snake_case, Bearer-токен, история по date, ID без потери точности', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.APPSFLYER_TOKEN = 'AF';
+  env.routes.push({ match: (u) => u.includes('hq1.appsflyer.com'), reply: { body: 'Date,Media Source (pid),Campaign ID,Installs,Clicks\n2026-10-01,Facebook Ads,123456789012345678,10,5\n2026-10-02,"googleadwords_int",2,7,3\n' } });
+  const t = env.run(`appsFlyer_({account:'id123456789', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
+  assert.deepStrictEqual(JSON.parse(json(t.headers)), ['date', 'media_source_pid', 'campaign_id', 'installs', 'clicks']);
+  assert.deepStrictEqual(JSON.parse(json(t.rows[0])), ['2026-10-01', 'Facebook Ads', '123456789012345678', 10, 5]);
+  const f = env.fetchLog[0];
+  assert.ok(f.url.startsWith('https://hq1.appsflyer.com/api/agg-data/export/app/id123456789/partners_by_date_report/v5?'));
+  assert.ok(f.url.includes('from=2026-10-01') && f.url.includes('to=2026-10-02'));
+  assert.strictEqual(f.opts.headers.Authorization, 'Bearer AF');
+  assert.throws(() => env.run(`appsFlyer_({account:'id1', from:'2026-10-01', to:'2026-10-01', level:'../x', dims:[], metrics:[], extra:{}})`), /Тип отчёта/);
+});
+
+test('AppsFlyer: пустой ответ → пустая таблица, лист не меняется', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.APPSFLYER_TOKEN = 'AF';
+  env.routes.push({ match: () => true, reply: { body: 'No data available' } });
+  const t = env.run(`appsFlyer_({account:'com.app', from:'2026-10-01', to:'2026-10-01', level:'geo_by_date_report', dims:[], metrics:[], extra:{}})`);
+  assert.strictEqual(t.rows.length, 0);
+});
+
+test('Adjust: date_period, day → date, app_token__in, Bearer-токен', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.ADJUST_TOKEN = 'AJ';
+  env.routes.push({ match: (u) => u.includes('automate.adjust.com'), reply: { body: { rows: [{ day: '2026-10-01', partner_name: 'Facebook', installs: '12', clicks: 30 }], totals: {} } } });
+  const t = env.run(`adjust_({account:'abc123, def456', from:'2026-10-01', to:'2026-10-02', level:'', dims:['date','partner_name'], metrics:['installs','clicks'], extra:{ad_spend_mode:'network'}})`);
+  const p = new URL(env.fetchLog[0].url).searchParams;
+  assert.strictEqual(p.get('date_period'), '2026-10-01:2026-10-02');
+  assert.strictEqual(p.get('dimensions'), 'day,partner_name');
+  assert.strictEqual(p.get('metrics'), 'installs,clicks');
+  assert.strictEqual(p.get('app_token__in'), 'abc123,def456');
+  assert.strictEqual(p.get('format_dates'), 'false');
+  assert.strictEqual(p.get('ad_spend_mode'), 'network');
+  assert.ok(!p.has('start_date'));
+  assert.strictEqual(env.fetchLog[0].opts.headers.Authorization, 'Bearer AJ');
+  assert.deepStrictEqual(JSON.parse(json(t.headers)), ['date', 'partner_name', 'installs', 'clicks']);
+  assert.deepStrictEqual(JSON.parse(json(t.rows[0])), ['2026-10-01', 'Facebook', 12, 30]);
+});
+
+test('CallRail: ID вида ACC…, страницы, Token-авторизация, start_time → date', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.CALLRAIL_TOKEN = 'CR';
+  env.routes.push({ match: (u) => u.includes('api.callrail.com'), reply: (u) => {
+    const page = Number(new URL(u).searchParams.get('page'));
+    return { body: { page, total_pages: 2, calls: [{ id: 'CAL' + page, source: 'Google Ads', customer_phone_number: '+77001234567', duration: 42, answered: true, start_time: '2026-10-0' + page + 'T10:00:00.000+05:00', tags: ['lead'] }] } };
+  } });
+  const t = env.run(`callRail_({account:'ACC8154748ae6bd4e278a7cddd38a662f4f', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
+  assert.strictEqual(env.fetchLog.length, 2);
+  assert.ok(env.fetchLog[0].url.startsWith('https://api.callrail.com/v3/a/ACC8154748ae6bd4e278a7cddd38a662f4f/calls.json?'));
+  assert.strictEqual(env.fetchLog[0].opts.headers.Authorization, 'Token token=CR');
+  assert.strictEqual(t.rows.length, 2);
+  const col = (h) => t.rows[0][t.headers.indexOf(h)];
+  assert.strictEqual(col('date'), '2026-10-01');
+  assert.strictEqual(col('customer_phone_number'), '+77001234567');
+  assert.strictEqual(col('tags'), '["lead"]');
+  assert.throws(() => env.run(`callRail_({account:'ACC/../x', from:'2026-10-01', to:'2026-10-01', level:'', dims:[], metrics:[], extra:{}})`), /ID аккаунта CallRail/);
+  // телефон с + записывается текстом, а не формулой/числом
+  env.run(`writeTable_('Calls', ${json(t)}, {from:'2026-10-01',to:'2026-10-02'}, {mode:''})`);
+  assert.strictEqual(env.sheets.Calls.data[1][t.headers.indexOf('customer_phone_number')], '+77001234567');
+});
+
+test('Airtable: offset, fields[], date_field не уходит в API, «007» — текст, снимок перезаписывает лист', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.AIRTABLE_TOKEN = 'AT';
+  let records = [[{ id: 'rec1', createdTime: '2026-01-01T00:00:00Z', fields: { SKU: '007', Qty: 1, Created: '2025-12-31' } }],
+    [{ id: 'rec2', createdTime: '2026-10-02T00:00:00Z', fields: { SKU: '008', Qty: 2, Created: '2026-10-02' } }]];
+  env.routes.push({ match: (u) => u.includes('api.airtable.com'), reply: (u) => {
+    const off = new URL(u).searchParams.get('offset');
+    return off ? { body: { records: records[1] } } : { body: { records: records[0], offset: 'itr1/rec1' } };
+  } });
+  const cfgRow = `{account:'appBASE', from:'2026-10-01', to:'2026-10-02', level:'Orders', dims:['SKU','Qty'], metrics:[], extra:{date_field:'Created', view:'Grid view'}}`;
+  const t = env.run(`airtable_(${cfgRow})`);
+  assert.strictEqual(env.fetchLog.length, 2);
+  const u = new URL(env.fetchLog[0].url);
+  assert.deepStrictEqual(u.searchParams.getAll('fields[]'), ['SKU', 'Qty']);
+  assert.ok(!u.searchParams.has('date_field') && !u.searchParams.has('fields'));
+  assert.strictEqual(u.searchParams.get('view'), 'Grid view');
+  assert.strictEqual(new URL(env.fetchLog[1].url).searchParams.get('offset'), 'itr1/rec1');
+  assert.deepStrictEqual(JSON.parse(json(t.headers.slice(0, 2))), ['date', 'id']);
+  assert.strictEqual(t.rows[0][0], '2025-12-31');                             // дата из date_field
+  env.run(`writeTable_('A', ${json(t)}, {from:'2026-10-01',to:'2026-10-02'}, {mode:''})`);
+  const sh = env.sheets.A, si = t.headers.indexOf('SKU');
+  assert.strictEqual(sh.data[1][si], '007'); assert.strictEqual(sh.data[2][si], '008');
+  assert.strictEqual(sh.data[1][t.headers.indexOf('Qty')], 1);
+  // запись удалили в Airtable → после прогона её нет и на листе (снимок, без задвоения)
+  records = [[records[1][0]], []];
+  env.fetchLog.length = 0;
+  env.routes[0].reply = () => ({ body: { records: records[0] } });
+  env.run(`writeTable_('A', airtable_(${cfgRow}), {from:'2026-10-01',to:'2026-10-02'}, {mode:''})`);
+  assert.strictEqual(sh.getLastRow(), 2);
+});
+
+test('Typeform: ответы по ref, since/until, пагинация before, текстовые ответы не становятся числами', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.TYPEFORM_TOKEN = 'TF';
+  let call = 0;
+  env.routes.push({ match: (u) => u.includes('api.typeform.com'), reply: (u) => {
+    call++;
+    const p = new URL(u).searchParams;
+    if (call === 1) {
+      assert.strictEqual(p.get('since'), '2026-10-01T00:00:00Z');
+      assert.strictEqual(p.get('until'), '2026-10-02T23:59:59Z');
+      assert.ok(!p.has('before'));
+      const items = [];
+      for (let i = 0; i < 1000; i++) items.push({ token: 't' + i, submitted_at: '2026-10-02T12:00:00Z', answers: [{ field: { ref: 'zip' }, type: 'text', text: '050000' }] });
+      return { body: { items } };
+    }
+    assert.strictEqual(p.get('before'), 't999');
+    return { body: { items: [{ token: 'last', submitted_at: '2026-10-01T09:00:00Z', answers: [
+      { field: { ref: 'q1' }, type: 'choice', choice: { label: 'Да' } },
+      { field: { ref: 'q2' }, type: 'number', number: 5 },
+      { field: { ref: 'q3' }, type: 'choices', choices: { labels: ['A', 'B'] } }] }] } };
+  } });
+  const t = env.run(`typeform_({account:'FORM', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
+  assert.strictEqual(t.rows.length, 1001);
+  const last = t.rows[t.rows.length - 1], col = (h) => last[t.headers.indexOf(h)];
+  assert.strictEqual(col('q1'), 'Да'); assert.strictEqual(col('q2'), 5); assert.strictEqual(col('q3'), 'A, B');
+  assert.strictEqual(col('date'), '2026-10-01');
+  env.run(`writeTable_('TF', ${json(t)}, {from:'2026-10-01',to:'2026-10-02'}, {mode:''})`);
+  const sh = env.sheets.TF;
+  assert.strictEqual(sh.data[sh.getLastRow() - 1][t.headers.indexOf('zip')], '050000');   // индекс не потерял ноль
+  assert.ok(isDate(sh.data[1][0]));                                          // дата осталась датой
+});
+
+test('Токены: меню спрашивает номер и меняет только выбранный токен', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.META_TOKEN = 'KEEP';
+  env.ui.answers.push('4', 'AF_TOKEN');   // 4 = APPSFLYER_TOKEN
+  env.run('setTokens()');
+  assert.strictEqual(env.props.script.APPSFLYER_TOKEN, 'AF_TOKEN');
+  assert.strictEqual(env.props.script.META_TOKEN, 'KEEP');
+  assert.ok(/4\. AppsFlyer/.test(env.ui.prompts[0].text) && /\[задан …KEEP\]/.test(env.ui.prompts[0].text));
+  env.ui.answers.push('99');
+  env.run('setTokens()');
+  assert.ok(/Не понял номер/.test(env.ui.alerts[env.ui.alerts.length - 1]));
+});
+
+test('Новые источники доступны в листе настроек и в parseRow_', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  ['APPSFLYER', 'ADJUST', 'CALLRAIL', 'AIRTABLE', 'TYPEFORM'].forEach((src) =>
+    assert.strictEqual(env.run(`parseRow_(['', '${src}', 'x', '', 'LAST_7_DAYS', '', '', '', '']).source`), src));
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));
