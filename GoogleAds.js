@@ -9,7 +9,7 @@
  * Для очень большого MCC замените последовательный select на AdsManagerApp.executeInParallel.
  */
 
-const VERSION = '2.19';
+const VERSION = '2.20';
 
 // ===== НАСТРОЙКИ =====
 const SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/ВАШ_ID_ТАБЛИЦЫ/edit';

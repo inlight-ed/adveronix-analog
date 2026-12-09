@@ -579,6 +579,32 @@ test('Meta «reduce the amount of data» не повторяется; после
   assert.deepStrictEqual(sleeps, [2000, 4000, 8000]);
 });
 
+test('Meta: дневная разбивка — период кусками по 30 дней; monthly и свой time_range — одним запросом; 100/1487534 не повторяется', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.META_TOKEN = 'M';
+  const ranges = [];
+  env.routes.push({ match: (u) => u.includes('/insights'), reply: (u) => {
+    const tr = JSON.parse(decodeURIComponent(/time_range=([^&]+)/.exec(u)[1]));
+    ranges.push(tr.since + ':' + tr.until);
+    return { body: { data: [{ date_start: tr.since, impressions: '1' }] } };
+  } });
+  const t = env.run(`metaAds_({account:'1', from:'2026-01-01', to:'2026-03-16', metrics:['impressions'], dims:[], level:'', extra:{}})`);
+  assert.deepStrictEqual(ranges, ['2026-01-01:2026-01-30', '2026-01-31:2026-03-01', '2026-03-02:2026-03-16']);
+  assert.strictEqual(t.rows.length, 3);
+  ranges.length = 0;
+  env.run(`metaAds_({account:'1', from:'2026-01-01', to:'2026-03-16', metrics:['impressions'], dims:[], level:'', extra:{time_increment:'monthly'}})`);
+  assert.deepStrictEqual(ranges, ['2026-01-01:2026-03-16']);
+  ranges.length = 0;
+  env.run(`metaAds_({account:'1', from:'2026-01-01', to:'2026-03-16', metrics:['impressions'], dims:[], level:'', extra:{time_range:'{"since":"2026-02-01","until":"2026-02-02"}'}})`);
+  assert.deepStrictEqual(ranges, ['2026-02-01:2026-02-02']);
+
+  const env2 = makeEnv(); env2.load('Code.gs');
+  env2.props.script.META_TOKEN = 'M';
+  env2.routes.push({ match: (u) => u.includes('graph.facebook.com'), reply: { code: 400, body: { error: { code: 100, error_subcode: 1487534, message: 'Please reduce the amount of data' } } } });
+  assert.throws(() => env2.run(`metaAds_({account:'1', from:'2026-10-01', to:'2026-10-01', metrics:[], dims:[], level:'', extra:{}})`), /слишком большой запрос/);
+  assert.strictEqual(env2.fetchLog.length, 1);
+});
+
 test('Текстовые разбивки не превращаются в числа: запрос «007», кампания «2024»', () => {
   const env = makeEnv(); env.load('Code.gs');
   const t = env.run(`recordsToTable_([{date:'2026-10-01', campaign_name:'2024', query:'007', clicks:'5'}], [])`);
