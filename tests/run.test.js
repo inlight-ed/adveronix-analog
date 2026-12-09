@@ -1435,4 +1435,50 @@ test('Google Ads: BASE_CURRENCY — валюта кабинета сама, ку
   assert.deepStrictEqual(sh.data[1].slice(1), [10, 2000, 4000, 'USD', 1]);
 });
 
+// ---------- v2.11: валюта кабинета из API ----------
+test('fx_from=auto: валюта Meta, TikTok и Директа из API, кэш на 7 дней, у.е. и ошибки Директа', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.META_TOKEN = 'M'; env.props.script.TIKTOK_TOKEN = 'T'; env.props.script.YANDEX_TOKEN = 'Y';
+  ratesSheet(env, [['', 'KZT', 500], ['', 'EUR', 0.5], ['', 'RUB', 100]]);
+  let directCur = 'RUB';
+  env.routes.push({ match: (u) => u.includes('graph.facebook.com') && u.includes('fields=currency'), reply: { body: { currency: 'KZT', id: 'act_1' } } });
+  env.routes.push({ match: (u) => u.includes('/advertiser/info/'), reply: { body: { code: 0, data: { list: [{ currency: 'EUR' }] } } } });
+  env.routes.push({ match: (u) => u === 'https://api.direct.yandex.com/json/v5/clients', reply: () => (directCur === 'ERR'
+    ? { body: { error: { error_code: 53, error_string: 'Authorization error', error_detail: 'token' } } }
+    : { body: { result: { Clients: [{ Currency: directCur }] } } }) });
+  const conv = (src, acc) => JSON.parse(json(env.run(`convertCurrency_({headers:['date','spend'], rows:[['2026-10-01',1000]]}, {source:'${src}', account:'${acc}', fx:{from:'AUTO', rate:0, columns:[]}, to:'2026-10-01'})`).rows[0]));
+  assert.deepStrictEqual(conv('META', '1'), ['2026-10-01', 2, 'KZT', 500]);
+  assert.deepStrictEqual(conv('TIKTOK', '777'), ['2026-10-01', 2000, 'EUR', 0.5]);
+  const tt = new URL(env.fetchLog.find((f) => f.url.includes('/advertiser/info/')).url).searchParams;
+  assert.strictEqual(tt.get('advertiser_ids'), '["777"]'); assert.strictEqual(tt.get('fields'), '["currency"]');
+  assert.deepStrictEqual(conv('YANDEX_DIRECT', 'client-login'), ['2026-10-01', 10, 'RUB', 100]);
+  const dr = env.fetchLog.find((f) => f.url.endsWith('/json/v5/clients'));
+  assert.strictEqual(dr.opts.headers['Client-Login'], 'client-login');
+  assert.deepStrictEqual(JSON.parse(dr.opts.payload), { method: 'get', params: { FieldNames: ['Currency'] } });
+  // повторно — из кэша, без запроса к API
+  const n = env.fetchLog.length; conv('META', '1'); assert.strictEqual(env.fetchLog.length, n);
+  directCur = 'YND_FIXED';
+  assert.throws(() => conv('YANDEX_DIRECT', 'old'), /условных единицах/);
+  directCur = 'ERR';
+  assert.throws(() => conv('YANDEX_DIRECT', 'bad'), /Директ: Authorization error: token \(код 53\)/);
+  // кабинет уже в USD — без перевода и без колонок fx
+  env.routes.unshift({ match: (u) => u.includes('act_2?fields=currency'), reply: { body: { currency: 'USD' } } });
+  assert.deepStrictEqual(JSON.parse(json(env.run(`convertCurrency_({headers:['spend'], rows:[[5]]}, {source:'META', account:'2', fx:{from:'AUTO', rate:0, columns:[]}, to:'2026-10-01'})`).headers)), ['spend']);
+});
+
+test('AUTO_FX: строки Meta/TikTok/Директа переводятся без fx_from; fx_from=none отключает; auto не для всех источников', () => {
+  const env = makeEnv();
+  env.run(fs.readFileSync(path.join(ROOT, 'Code.gs'), 'utf8').replace('const AUTO_FX = false;', 'const AUTO_FX = true;'));
+  const fx = (row) => JSON.parse(json(env.run(`parseRow_(${json(row)}).fx`)));
+  assert.strictEqual(fx(['', 'META', 'act_1', '', 'LAST_7_DAYS', '', '', '', '']).from, 'AUTO');
+  assert.strictEqual(fx(['', 'YANDEX_DIRECT', '', '', 'LAST_7_DAYS', '', '', '', '']).from, 'AUTO');
+  assert.strictEqual(fx(['', 'META', 'act_1', '', 'LAST_7_DAYS', '', '', '', 'fx_from=none']).from, '');
+  assert.strictEqual(fx(['', 'META', 'act_1', '', 'LAST_7_DAYS', '', '', '', 'fx_from=EUR']).from, 'EUR');
+  assert.strictEqual(fx(['', 'GA4', '1', '', 'LAST_7_DAYS', '', '', '', '']).from, '');     // GA4 сам не переводится
+  assert.throws(() => env.run(`parseRow_(['', 'GA4', '1', '', 'LAST_7_DAYS', '', '', '', 'fx_from=auto'])`), /умею узнавать у META, TIKTOK, YANDEX_DIRECT/);
+  // по умолчанию (AUTO_FX = false) — без fx_from ничего не переводится
+  const plain = makeEnv(); plain.load('Code.gs');
+  assert.strictEqual(JSON.parse(json(plain.run(`parseRow_(['', 'META', 'act_1', '', 'LAST_7_DAYS', '', '', '', '']).fx`))).from, '');
+});
+
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

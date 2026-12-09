@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.10';
+const VERSION = '2.11';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -20,6 +20,11 @@ const DATE_FORMAT = 'dd-mm-yyyy';
 // Базовая валюта: суммы строк с fx_from=… переводятся в неё по листу «Курсы» (или fx_rate=…).
 const BASE_CURRENCY = 'USD';
 const RATES_SHEET = 'Курсы';
+// true — строки META, TIKTOK и YANDEX_DIRECT переводятся в BASE_CURRENCY сами: валюта кабинета берётся из API
+// (fx_from вписывать не нужно; fx_from=none — не переводить строку). false — только строки с fx_from=… .
+// Включая, перезагрузите историю большим периодом: иначе на листе смешаются старые суммы и новые в USD.
+const AUTO_FX = false;
+const FX_AUTO_SOURCES = ['META', 'TIKTOK', 'YANDEX_DIRECT'];
 const META_API_VERSION = 'v26.0';
 const TIKTOK_API = 'https://business-api.tiktok.com/open_api/v1.3';
 const YANDEX_DIRECT_REPORTS_URL = 'https://api.direct.yandex.com/json/v5/reports';
@@ -484,7 +489,12 @@ function parseRow_(row) {
   delete extra.mode;   // служебный параметр (upsert / replace), в API не передаётся
   // перевод валюты (служебные, в API не передаются): fx_from=KZT, fx_rate=470, fx_columns=spend,cpc
   const fx = { from: String(extra.fx_from || '').trim().toUpperCase(), rate: 0, columns: splitList_(extra.fx_columns) };
-  if (fx.from && !/^[A-Z]{3}$/.test(fx.from)) throw new Error('fx_from=' + extra.fx_from + ': код валюты из 3 букв, например KZT');
+  if (!fx.from && AUTO_FX && FX_AUTO_SOURCES.indexOf(source) >= 0) fx.from = 'AUTO';   // валюта — из API кабинета
+  if (fx.from === 'NONE') fx.from = '';
+  if (fx.from === 'AUTO' && FX_AUTO_SOURCES.indexOf(source) < 0) {
+    throw new Error('fx_from=auto: валюту кабинета умею узнавать у ' + FX_AUTO_SOURCES.join(', ') + '; для ' + source + ' укажите её, например fx_from=KZT');
+  }
+  if (fx.from && fx.from !== 'AUTO' && !/^[A-Z]{3}$/.test(fx.from)) throw new Error('fx_from=' + extra.fx_from + ': код валюты из 3 букв (например KZT), auto или none');
   if (extra.fx_rate !== undefined) {
     fx.rate = Number(String(extra.fx_rate).replace(',', '.'));
     if (!(fx.rate > 0)) throw new Error('fx_rate=' + extra.fx_rate + ': сколько единиц валюты за 1 ' + BASE_CURRENCY + ', например 470');
@@ -1583,6 +1593,41 @@ function rateFor_(cur, day) {
   return hit.rate;
 }
 
+const DIRECT_CLIENTS_URL = 'https://api.direct.yandex.com/json/v5/clients';
+
+/** Валюта рекламного кабинета из API площадки (fx_from=auto). Запоминается на 7 дней — меняется она редко. */
+function accountCurrency_(c) {
+  const props = PropertiesService.getScriptProperties();
+  const key = 'FXCUR_' + c.source + '_' + c.account;
+  try {
+    const hit = JSON.parse(props.getProperty(key) || 'null');
+    if (hit && Date.now() - hit.at < 7 * 864e5) return hit.cur;
+  } catch (ignore) {}
+  let cur = '';
+  if (c.source === 'META') {
+    const acc = 'act_' + c.account.replace(/^act_/, '');
+    cur = fetchJson_('https://graph.facebook.com/' + META_API_VERSION + '/' + acc + '?fields=currency',
+      { headers: { Authorization: 'Bearer ' + getToken_('META_TOKEN') } }).currency;
+  } else if (c.source === 'TIKTOK') {
+    const j = fetchJson_(TIKTOK_API + '/advertiser/info/?' + qs_({ advertiser_ids: JSON.stringify([c.account]), fields: JSON.stringify(['currency']) }),
+      { headers: { 'Access-Token': getToken_('TIKTOK_TOKEN') } });
+    if (j.code !== 0) throw new Error('TikTok: ' + j.message + ' (code ' + j.code + ')');
+    cur = ((j.data && j.data.list) || [])[0] && j.data.list[0].currency;
+  } else if (c.source === 'YANDEX_DIRECT') {
+    const headers = { Authorization: 'Bearer ' + getToken_('YANDEX_TOKEN'), 'Accept-Language': 'ru' };
+    if (c.account) headers['Client-Login'] = c.account;
+    const j = fetchJson_(DIRECT_CLIENTS_URL, { method: 'post', contentType: 'application/json; charset=utf-8',
+      payload: JSON.stringify({ method: 'get', params: { FieldNames: ['Currency'] } }), headers: headers });
+    if (j.error) throw new Error('Директ: ' + j.error.error_string + (j.error.error_detail ? ': ' + j.error.error_detail : '') + ' (код ' + j.error.error_code + ')');
+    cur = ((j.result && j.result.Clients) || [])[0] && j.result.Clients[0].Currency;
+    if (cur === 'YND_FIXED') throw new Error('Директ ведётся в условных единицах (у.е.) — задайте валюту и курс сами: fx_from=…; fx_rate=…');
+  }
+  cur = String(cur || '').toUpperCase();
+  if (!/^[A-Z]{3}$/.test(cur)) throw new Error(c.source + ': не удалось узнать валюту кабинета — укажите её в fx_from=…');
+  props.setProperty(key, JSON.stringify({ cur: cur, at: Date.now() }));
+  return cur;
+}
+
 /** Денежная колонка: расходы, выручка, цена за действие. Доли и коэффициенты (CTR, ROAS) — нет. */
 function isMoneyField_(h) {
   const words = String(h).replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
@@ -1592,8 +1637,10 @@ function isMoneyField_(h) {
 
 /** Перевод денежных колонок таблицы в BASE_CURRENCY; добавляет колонки fx_currency и fx_rate. */
 function convertCurrency_(table, c) {
-  const fx = c.fx || {};
-  if (!fx.from || fx.from === BASE_CURRENCY || !table.rows.length) return table;
+  const fx = Object.assign({}, c.fx || {});
+  if (!fx.from || !table.rows.length) return table;
+  if (fx.from === 'AUTO') fx.from = accountCurrency_(c);
+  if (fx.from === BASE_CURRENCY) return table;
   const headers = table.headers.slice();
   let money;
   if (fx.columns.length) {
