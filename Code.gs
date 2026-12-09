@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.19';
+const VERSION = '2.20';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -774,15 +774,22 @@ function metaAds_(c) {
   const daily = String(params.time_increment) === '1';
   const opts = { headers: { Authorization: 'Bearer ' + token } };   // токен — в заголовке, не в URL
   const objs = [];
-  let url = 'https://graph.facebook.com/' + META_API_VERSION + '/' + acc + '/insights?' + qs_(params);
-  while (url) {
-    checkTime_();
-    const j = fetchJson_(url, opts);
-    (j.data || []).forEach(rec => objs.push(flattenMeta_(rec, daily)));
-    url = j.paging && j.paging.next ? j.paging.next : null;
-    // токен уходит в заголовке — не отправляем его на чужой хост, если в ответе подменена ссылка
-    if (url && url.indexOf('https://graph.facebook.com/') !== 0) throw new Error('Meta вернула недопустимую ссылку следующей страницы — выгрузка остановлена.');
-  }
+  // Meta ограничивает объём данных на запрос (ошибка 100/1487534): дневную разбивку берём кусками по 30 дней.
+  // Свои time_range / time_ranges / date_preset в доп. параметрах и недневная разбивка — одним запросом, как задано.
+  const ownRange = ['time_range', 'time_ranges', 'date_preset'].some(k => c.extra[k] !== undefined);
+  const chunks = daily && !ownRange ? splitRange_(c.from, c.to, 30) : [null];
+  chunks.forEach(range => {
+    const p = range ? Object.assign({}, params, { time_range: JSON.stringify({ since: range[0], until: range[1] }) }) : params;
+    let url = 'https://graph.facebook.com/' + META_API_VERSION + '/' + acc + '/insights?' + qs_(p);
+    while (url) {
+      checkTime_();
+      const j = fetchJson_(url, opts);
+      (j.data || []).forEach(rec => objs.push(flattenMeta_(rec, daily)));
+      url = j.paging && j.paging.next ? j.paging.next : null;
+      // токен уходит в заголовке — не отправляем его на чужой хост, если в ответе подменена ссылка
+      if (url && url.indexOf('https://graph.facebook.com/') !== 0) throw new Error('Meta вернула недопустимую ссылку следующей страницы — выгрузка остановлена.');
+    }
+  });
   return recordsToTable_(objs, ['date_start'].concat(c.dims, fields));
 }
 
@@ -2747,7 +2754,9 @@ function fetchJson_(url, options) {
     const metaErr = json && json.error && typeof json.error === 'object' ? json.error : null;
     const metaCode = metaErr ? metaErr.code : undefined;
     // Meta отвечает кодом 1 и на «слишком большой запрос» — повтор того же запроса бесполезен
-    const tooBig = metaCode === 1 && /reduce the amount of data/i.test(String(metaErr.message || ''));
+    // и кодом 100 / подкодом 1487534 — лимит данных на один запрос Insights
+    const tooBig = (metaCode === 1 && /reduce the amount of data/i.test(String(metaErr.message || ''))) ||
+      (metaCode === 100 && metaErr.error_subcode === 1487534);
     const retry = code === 429 || (code >= 500 && !once) ||
       (metaCode !== undefined && !tooBig && META_RETRY_CODES.indexOf(metaCode) >= 0) ||   // Meta: лимит как HTTP 400
       (json && json.code === 40100);                                                     // TikTok: лимит как HTTP 200
