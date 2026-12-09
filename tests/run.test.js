@@ -22,6 +22,7 @@ class Sheet {
   getName() { return this.name; }
   hideSheet() { this.hidden = true; }
   clear() { this.data = []; this.fmt = {}; }
+  deleteRows(r, n) { this.data.splice(r - 1, n); }
   getProtections() { return this.protections; }
   protect() { const p = { setDescription() { return p; }, setWarningOnly() { return p; } }; this.protections.push(p); return p; }
   getRange(r, c, nr = 1, nc = 1) {
@@ -1988,6 +1989,103 @@ test('Параметры проверяются до запроса: max_rows=ab
   assert.strictEqual(env.run(`numParam_({max_rows:'50 000'.replace(' ', '')}, 'max_rows', 1, 1, 1e6, true)`), 50000);
   assert.strictEqual(env.run(`numParam_({}, 'max_rows', 7, 1, 1e6, true)`), 7);
   assert.strictEqual(env.run(`numParam_({max_gb:'0,5'}, 'max_gb', 10, 0.01, 1e5, false)`), 0.5);
+});
+
+// ---------- v2.18: журнал запусков (A-09) ----------
+const logRows = (env) => { const sh = env.sheets['Журнал']; return sh ? sh.data.slice(1, sh.getLastRow()) : []; };
+
+test('Журнал: строка на каждое выполнение — SUCCESS / FAILED / EMPTY, кто, период, строк, время', () => {
+  const { env, cfg } = ga4Env();
+  cfg.data[1] = [true, 'GA4', '123456', 'GA4', 'LAST_5_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', ''];
+  cfg.data[2] = [true, 'НЕТ_ТАКОГО', '1', 'X', 'YESTERDAY', '', '', '', '', '', '', ''];
+  setGa4(env, 1);
+  env.run('refreshAll()');
+  let log = logRows(env);
+  assert.strictEqual(env.sheets['Журнал'].data[0][8], 'Статус');
+  assert.strictEqual(log.length, 2);
+  assert.ok(isDate(log[0][0])); assert.strictEqual(log[0][1].length, 8);        // метка прогона
+  assert.deepStrictEqual(log[0].slice(2, 7), ['owner@example.com', 2, 'GA4', '123456', 'GA4']);
+  assert.ok(/→/.test(log[0][7])); assert.strictEqual(log[0][8], 'SUCCESS'); assert.strictEqual(log[0][9], 5);
+  assert.strictEqual(typeof log[0][10], 'number');
+  assert.strictEqual(log[1][8], 'FAILED'); assert.ok(/Неизвестный источник/.test(log[1][11]));
+  assert.strictEqual(log[0][1], log[1][1]);                                       // один прогон — одна метка
+  env.AnalyticsData.Properties.runReport = () => ({ rows: [], rowCount: 0 });
+  cfg.data[2][0] = false;
+  env.run('refreshAll()');
+  log = logRows(env);
+  assert.strictEqual(log[2][8], 'EMPTY'); assert.notStrictEqual(log[2][1], log[0][1]);
+  assert.throws(() => env.run(`writeTable_('Журнал', {header:['a'], rows:[[1]]}, {}, {source:'META', extra:{}})`), /Нельзя писать данные в лист «Журнал»/);
+});
+
+test('Журнал: PARTIAL при обрезке, WAITING один раз на ожидание, PAUSED при нехватке времени; сбой журнала не ломает выгрузку', () => {
+  const { env, cfg } = ga4Env();
+  cfg.data[1] = [true, 'GA4', '123456', 'GA4', 'LAST_5_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', ''];
+  setGa4(env, 1);
+  env.run(`CONNECTORS.GA4 = function (c) { const t = ga4_(c); t.warning = 'обрезано по max_rows'; return t; }`);
+  env.run('refreshAll()');
+  assert.strictEqual(logRows(env)[0][8], 'PARTIAL', logRows(env)[0][11]);
+  // ожидание отчёта площадки: первая проверка пишется, повторные — нет
+  const row = json(cfg.data[1]);
+  env.run(`CONNECTORS.GA4 = function () { throw new Error('ASYNC_PENDING'); }`);
+  env.run(`runRow_(getConfigSheet_(), 2, ${row})`);
+  env.run(`runRow_(getConfigSheet_(), 2, getConfigSheet_().getRange(2, 1, 1, HEADERS.length).getValues()[0])`);
+  assert.deepStrictEqual(logRows(env).map((l) => l[8]), ['PARTIAL', 'WAITING']);
+  env.run(`CONNECTORS.GA4 = function () { throw new Error('TIME_BUDGET'); }`);
+  env.run(`runRow_(getConfigSheet_(), 2, ${row})`);
+  assert.strictEqual(logRows(env)[2][8], 'PAUSED');
+  // журнал сломан (например, лист защищён) — строка всё равно обновляется
+  setGa4(env, 1); env.run(`CONNECTORS.GA4 = ga4_`);
+  env.sheets['Журнал'].getRange = () => { throw new Error('нет доступа к журналу'); };
+  const res = env.run(`runRow_(getConfigSheet_(), 2, ${json(Object.assign([], cfg.data[1], { 8: '' }))})`);
+  assert.strictEqual(res, null); assert.ok(/✅ OK/.test(cfg.data[1][9]));
+});
+
+test('Журнал: хранит не больше LOG_MAX_ROWS записей, удаляет старые пачкой', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.run('RUN_ID = "abcdefgh-1"');
+  const sh = env.run(`logSheet_()`);
+  for (let i = 0; i < 5099; i++) sh.data.push([new Date(), 'old', '', i]);
+  env.run(`logRun_(2, [true, 'META', 'act_1', 'M'], null, 'SUCCESS', 1, Date.now(), '=HYPERLINK("x")')`);
+  assert.strictEqual(sh.getLastRow() - 1, 5000);
+  assert.strictEqual(sh.writes[sh.writes.length - 1][0], 5101);                   // новая запись — после последней, затем чистка
+  assert.strictEqual(sh.data[1][3], 100);                                         // самые старые удалены
+});
+
+test('Аномалия: строк резко меньше, чем в прошлый раз за тот же период — ⚠ в статусе, журнале и Telegram-сводке', () => {
+  const { env, cfg } = ga4Env();
+  cfg.data[1] = [true, 'GA4', '123456', 'GA4', 'LAST_30_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', ''];
+  setGa4(env, 1); env.run('refreshAll()');
+  assert.strictEqual(logRows(env)[0][9], 30);
+  const runReport = env.AnalyticsData.Properties.runReport;
+  env.AnalyticsData.Properties.runReport = (req) => { const r = runReport(req); r.rows = r.rows.slice(0, 10); r.rowCount = 10; return r; };
+  env.props.script.TG_BOT_TOKEN = 'B'; env.props.script.TG_CHAT_ID = 'C';
+  const tg = []; env.routes.push({ match: (u) => u.includes('api.telegram.org'), reply: (u, o) => { tg.push(o.payload.text); return { body: { ok: true } }; } });
+  env.run('refreshAll()');
+  assert.ok(/✅ OK.*⚠ строк 10 вместо 30 в прошлый раз \(−67%\)/.test(cfg.data[1][9]), cfg.data[1][9]);
+  assert.strictEqual(logRows(env)[1][8], 'SUCCESS'); assert.ok(/вместо 30/.test(logRows(env)[1][11]));
+  assert.ok(tg.length === 1 && /вместо 30/.test(tg[0]));
+  env.run('refreshAll()');                                                        // 10 → 10: уже не аномалия
+  assert.ok(!/⚠/.test(cfg.data[1][9]));
+  cfg.data[1][4] = 'LAST_5_DAYS'; env.run('refreshAll()');                        // другой период — не сравниваем
+  assert.ok(!/⚠/.test(cfg.data[1][9]));
+});
+
+test('Застывшие данные: строка не обновлялась дольше STALE_HOURS — ⏰ в Telegram, раз в сутки; чужие строки тоже видны', () => {
+  const { env, cfg } = ga4Env();
+  cfg.data[1] = [true, 'GA4', '123456', 'GA4', 'LAST_5_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', ''];
+  cfg.data[2] = [true, 'GA4', '777', 'GA4b', 'LAST_5_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', '', 'anna@example.com'];
+  setGa4(env, 1); env.run('refreshAll()');
+  env.props.script.TG_BOT_TOKEN = 'B'; env.props.script.TG_CHAT_ID = 'C';
+  const tg = []; env.routes.push({ match: (u) => u.includes('api.telegram.org'), reply: (u, o) => { tg.push(o.payload.text); return { body: { ok: true } }; } });
+  // строка Анны когда-то обновлялась, но её автообновление встало 3 дня назад
+  const key = env.run(`okKey_(${json(cfg.data[2])})`);
+  env.props.script[key] = json({ t: Date.now() - 3 * 864e5, rows: 5, period: 'LAST_5_DAYS' });
+  env.run('refreshAll()');
+  assert.strictEqual(tg.length, 1);
+  assert.ok(/⏰ Строка 3 \[GA4 → GA4b\]: данные не обновлялись 3 дн\..*личная строка anna@example.com/.test(tg[0]), tg[0]);
+  assert.ok(!/Строка 2/.test(tg[0]));                                              // свежая строка — без алерта
+  env.run('refreshAll()');
+  assert.strictEqual(tg.length, 1);                                                // повтор — не раньше чем через сутки
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.17';
+const VERSION = '2.18';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -22,6 +22,11 @@ const BASE_CURRENCY = 'USD';
 const RATES_SHEET = 'Курсы';
 const EMAIL_SHEET = 'Рассылка';
 const COMPARE_SHEET = 'Сравнение';
+const LOG_SHEET = 'Журнал';               // журнал запусков: строка на каждое выполнение строки «Отчётов»
+const LOG_MAX_ROWS = 5000;                // старые записи журнала удаляются
+const STALE_HOURS = 36;                   // алерт, если данные строки не обновлялись дольше
+const ROW_DROP_PCT = 50;                  // алерт, если строк стало меньше на столько процентов…
+const ROW_DROP_MIN = 20;                  // …и в прошлый раз было хотя бы столько строк
 // true — строки META, TIKTOK и YANDEX_DIRECT переводятся в BASE_CURRENCY сами: валюта кабинета берётся из API
 // (fx_from вписывать не нужно; fx_from=none — не переводить строку). false — только строки с fx_from=… .
 // Включая, перезагрузите историю большим периодом: иначе на листе смешаются старые суммы и новые в USD.
@@ -126,6 +131,7 @@ function onOpen() {
     .addItem('Настроить подключение к базе (JDBC)', 'setupJdbcProfile')
     .addItem('Курсы валют (перевод в ' + BASE_CURRENCY + ')', 'setupRatesSheet')
     .addItem('Настроить Telegram-алерты', 'setupTelegramAlerts')
+    .addItem('🗒 Журнал запусков', 'openRunLog')
     .addSubMenu(SpreadsheetApp.getUi().createMenu('📧 Email-рассылка')
       .addItem('Создать / восстановить лист «Рассылка»', 'setupEmailSheet')
       .addItem('Отправить сейчас (мои и общие строки)', 'sendEmailsNow')
@@ -493,6 +499,7 @@ function runLocked_(startRow, onlyRows) {
   }
   deleteTriggersFor_('continueRefresh');
   clearAttempts_();
+  try { checkStale_(); } catch (e) { console.error(e); }
   try { buildComparisons_(); } catch (e) { pushError_('📈 Сравнение: ' + String(e && e.message || e).slice(0, 300)); }
   try { sendEmails_(auto); } catch (e) { pushError_('📧 Рассылка: ' + String(e && e.message || e).slice(0, 300)); }
   flushErrors_();   // ошибки рассылки попадут в ту же Telegram-сводку
@@ -554,23 +561,29 @@ function runRow_(sh, r, row, manual) {
   const attKey = 'ATT_' + r;
   const attempts = Number(props.getProperty(attKey) || 0) + 1;
   props.setProperty(attKey, String(attempts));
+  const t0 = Date.now(), prevStatus = String(row[COL.STATUS - 1] || '');
+  let cfg = null;
   sh.getRange(r, COL.STATUS).setValue('⏳ Загрузка…');
   SpreadsheetApp.flush();
   try {
-    const cfg = parseRow_(row);
+    cfg = parseRow_(row);
     if (sheetUsers_(sh, cfg.sheet) > 1) cfg.sharedKey = cfg.account ? cfg.source + ':' + cfg.account : cfg.source;
     // суммы → BASE_CURRENCY (если задан fx_from), затем расчётные метрики calc=…
     const table = applyCalc_(convertCurrency_(cfg.connector(cfg), cfg), cfg.calc);
     const written = writeTable_(cfg.sheet, table, { from: cfg.from, to: cfg.to }, cfg);
     const note = written === 'EMPTY' ? ' (данных нет — лист не менялся)' : '';
+    const drop = rowDrop_(row, cfg, table.rows.length);   // резкое падение числа строк — повод проверить источник
     sh.getRange(r, COL.STATUS, 1, 3).setValues([[(table.warning ? '⚠ ' + table.warning + '  ' : '✅ OK  ') +
-      showDate_(cfg.from, cfg.dateFormat) + ' → ' + showDate_(cfg.to, cfg.dateFormat) + note, new Date(), table.rows.length]]);
+      showDate_(cfg.from, cfg.dateFormat) + ' → ' + showDate_(cfg.to, cfg.dateFormat) + note + (drop ? '  ⚠ ' + drop : ''), new Date(), table.rows.length]]);
     props.deleteProperty(attKey);
-    return table.warning ? { error: '⚠ ' + table.warning } : null;
+    const problem = [table.warning, drop].filter(Boolean).join('; ');
+    logRun_(r, row, cfg, written === 'EMPTY' ? 'EMPTY' : table.warning ? 'PARTIAL' : 'SUCCESS', table.rows.length, t0, problem);
+    return problem ? { error: '⚠ ' + problem } : null;
   } catch (e) {
     const msg = String(e && e.message || e);
     if (msg === 'ASYNC_PENDING') {   // площадка ещё формирует отчёт — это не попытка, а ожидание
       if (attempts > 1) props.setProperty(attKey, String(attempts - 1)); else props.deleteProperty(attKey);
+      if (prevStatus.indexOf('⏳ Площадка') !== 0) logRun_(r, row, cfg, 'WAITING', '', t0, 'площадка формирует отчёт');   // одна запись на ожидание, не на каждую проверку
       sh.getRange(r, COL.STATUS).setValue(manual
         ? '⏳ Площадка формирует отчёт — нажмите «Обновить выбранную строку» ещё раз через пару минут'
         : '⏳ Площадка формирует отчёт — проверю через минуту (до ' + Math.round(ASYNC_MAX_MS / 60000) + ' мин)');
@@ -582,20 +595,104 @@ function runRow_(sh, r, row, manual) {
         props.deleteProperty(attKey);
         const err = 'Не уложился в лимит времени за ' + MAX_ROW_ATTEMPTS + ' попытки — сузьте период или уберите разбивки';
         sh.getRange(r, COL.STATUS, 1, 3).setValues([['❌ ' + err, new Date(), '']]);
+        logRun_(r, row, cfg, 'FAILED', '', t0, err);
         return { error: err };
       }
       sh.getRange(r, COL.STATUS).setValue(manual
         ? '⏸ Не хватило времени — нажмите «Обновить выбранную строку» ещё раз (попытка ' + (attempts + 1) + ' из ' + MAX_ROW_ATTEMPTS + ')'
         : '⏸ Не хватило времени — продолжу через минуту (попытка ' + (attempts + 1) + ')');
       SpreadsheetApp.flush();
+      logRun_(r, row, cfg, 'PAUSED', '', t0, 'не хватило времени, попытка ' + attempts + ' из ' + MAX_ROW_ATTEMPTS);
       return 'RESUME';
     }
     props.deleteProperty(attKey);
     console.error(e);
     const err = msg.slice(0, 500);
     sh.getRange(r, COL.STATUS, 1, 3).setValues([['❌ ' + err, new Date(), '']]);
+    logRun_(r, row, cfg, 'FAILED', '', t0, err);
     return { error: err };
   }
+}
+
+// ===================== ЖУРНАЛ ЗАПУСКОВ =====================
+const LOG_HEADERS = ['Начало', 'Прогон', 'Кто запускал', 'Строка', 'Источник', 'Аккаунт', 'Лист', 'Период', 'Статус', 'Строк', 'Секунд', 'Сообщение'];
+
+function isServiceSheet_(name) {
+  return [CONFIG_SHEET, RATES_SHEET, EMAIL_SHEET, COMPARE_SHEET, LOG_SHEET].indexOf(name) >= 0 || String(name).indexOf('⟲ копия ') === 0;
+}
+
+function logSheet_() {
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(LOG_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(LOG_SHEET);
+    sh.getRange(1, 1, 1, LOG_HEADERS.length).setValues([LOG_HEADERS]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+function openRunLog() {
+  const sh = logSheet_();
+  SpreadsheetApp.getActive().setActiveSheet(sh);
+  toast_('Журнал: SUCCESS — данные записаны, PARTIAL — с предупреждением (обрезка по max_rows и т.п.), EMPTY — площадка не вернула данных, ' +
+    'WAITING — площадка готовит отчёт, PAUSED — не хватило времени, продолжу, FAILED — ошибка. Хранятся последние ' + LOG_MAX_ROWS + ' записей.');
+}
+
+/** Запись в журнал. Сбой журнала не должен ломать выгрузку — только в консоль. */
+function logRun_(r, row, cfg, status, rows, t0, msg) {
+  try {
+    const sh = logSheet_();
+    const last = Math.max(1, sh.getLastRow());
+    const period = cfg ? showDate_(cfg.from, cfg.dateFormat) + ' → ' + showDate_(cfg.to, cfg.dateFormat) : String(row[COL.PERIOD - 1] || '');
+    sh.getRange(last + 1, 1, 1, LOG_HEADERS.length).setValues([[new Date(t0), String(RUN_ID || '').slice(0, 8), me_(), r,
+      String(row[COL.SOURCE - 1] || '').trim().toUpperCase(), safeCell_(String(row[COL.ACCOUNT - 1] || '').trim()),
+      safeCell_(cfg ? cfg.sheet : String(row[COL.SHEET - 1] || '')), period, status, rows,
+      Math.round((Date.now() - t0) / 100) / 10, safeCell_(String(msg || '').slice(0, 500))]]);
+    const extra = last - LOG_MAX_ROWS;   // last+1 — новая строка; записей last, держим не больше LOG_MAX_ROWS
+    if (extra >= 100) sh.deleteRows(2, extra);   // удаляем пачкой, а не по одной
+  } catch (e) { console.error('Журнал: ' + e); }
+}
+
+/** Ключ строки «Отчётов» для истории успехов: владелец + источник + аккаунт + лист (номер строки может смениться). */
+function okKey_(row) {
+  return 'OK_' + hash_([rowOwner_(row), String(row[COL.SOURCE - 1] || '').trim().toUpperCase(),
+    String(row[COL.ACCOUNT - 1] || '').trim(), String(row[COL.SHEET - 1] || '').trim()].join('|'));
+}
+
+function okRecord_(row) {
+  try { return JSON.parse(PropertiesService.getScriptProperties().getProperty(okKey_(row)) || 'null'); } catch (e) { return null; }
+}
+
+/** Запоминает успех строки; возвращает текст предупреждения, если строк резко меньше, чем в прошлый раз за тот же период. */
+function rowDrop_(row, cfg, n) {
+  const prev = okRecord_(row);
+  PropertiesService.getScriptProperties().setProperty(okKey_(row), JSON.stringify({ t: Date.now(), rows: n, period: cfg.period }));
+  if (!prev || prev.period !== cfg.period || !(prev.rows >= ROW_DROP_MIN)) return '';
+  if (n >= prev.rows * (1 - ROW_DROP_PCT / 100)) return '';
+  return 'строк ' + n + ' вместо ' + prev.rows + ' в прошлый раз (−' + Math.round((1 - n / prev.rows) * 100) + '%) — проверьте фильтры и доступы';
+}
+
+/** Конец прогона: включённые строки, которые давно не обновлялись успешно (у любого участника), — в Telegram-сводку, раз в сутки на строку. */
+function checkStale_() {
+  const sh = getConfigSheet_();
+  const last = sh.getLastRow();
+  if (last < 2) return;
+  const props = PropertiesService.getScriptProperties();
+  const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
+  sh.getRange(2, 1, last - 1, HEADERS.length).getValues().forEach((row, i) => {
+    if (row[COL.ON - 1] !== true || !String(row[COL.SOURCE - 1]).trim()) return;
+    const rec = okRecord_(row);
+    if (!rec || !rec.t) return;   // ещё ни разу не было успеха (или до v2.18) — сравнивать не с чем
+    const hours = (Date.now() - rec.t) / 36e5;
+    if (hours < STALE_HOURS || (rec.alerted && Date.now() - rec.alerted < 864e5)) return;
+    rec.alerted = Date.now();
+    props.setProperty(okKey_(row), JSON.stringify(rec));
+    const owner = rowOwner_(row);
+    pushError_('⏰ Строка ' + (i + 2) + ' [' + row[COL.SOURCE - 1] + ' → ' + (row[COL.SHEET - 1] || row[COL.SOURCE - 1]) + ']: данные не обновлялись ' +
+      (hours >= 48 ? Math.floor(hours / 24) + ' дн.' : Math.floor(hours) + ' ч') + ' (последний успех ' + Utilities.formatDate(new Date(rec.t), tz, 'dd.MM.yyyy HH:mm') + ')' +
+      (owner ? ' — личная строка ' + owner + ', проверьте её автообновление' : ''));
+  });
 }
 
 /** Сколько строк настроек пишут в этот лист (включённые и выключенные — чтобы ключ не «прыгал»). */
@@ -2569,7 +2666,7 @@ function sendEmails_(auto) {
         sh.getRange(r, ECOL.STATUS).setValue('⏸ Не хватило времени — отправлю в следующий прогон');
         continue;   // отметку не ставим — письмо уйдёт в следующий прогон
       }
-      if (!name || name === CONFIG_SHEET || name === RATES_SHEET || name === EMAIL_SHEET || name === COMPARE_SHEET) throw new Error('Укажите лист с данными (не служебный)');
+      if (!name || isServiceSheet_(name)) throw new Error('Укажите лист с данными (не служебный)');
       const freq = String(row[ECOL.FREQ - 1] || 'DAILY').trim().toUpperCase();
       if (EMAIL_FREQS.indexOf(freq) < 0) throw new Error('Частота: ' + EMAIL_FREQS.join(', '));
       const to = uniq_(splitList_(row[ECOL.TO - 1]).map(x => x.toLowerCase()));
@@ -2710,7 +2807,7 @@ function errorText_(json, text) {
 function writeTable_(name, table, range, cfg) {
   checkTime_();
   const ss = SpreadsheetApp.getActive();
-  if (name === CONFIG_SHEET || name === RATES_SHEET || name === EMAIL_SHEET || name === COMPARE_SHEET) throw new Error('Нельзя писать данные в лист «' + name + '»');
+  if (isServiceSheet_(name)) throw new Error('Нельзя писать данные в лист «' + name + '»');
   const sh = ss.getSheetByName(name) || ss.insertSheet(name);
   restoreWrite_(sh);   // прошлая запись в этот лист оборвалась — сначала возвращаем лист в исходное состояние
   const tz = ss.getSpreadsheetTimeZone();
