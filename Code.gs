@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.20';
+const VERSION = '2.21';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -102,8 +102,10 @@ const CONNECTORS = {
 // Источники, где колонка «Метрики / поля» — запрос целиком (SQL / язык запросов SA360), запятые не разбираются
 // BigQuery: сколько ГБ (ГиБ) может прочитать один запрос, если в строке не задан max_gb=… (A-05).
 const BQ_MAX_GB = 10;
-// JDBC: тайм-аут запроса по умолчанию, секунд (timeout_s=… в строке, 5–300) (A-06).
-const JDBC_TIMEOUT_S = 120;
+// JDBC: тайм-аут запроса, секунд (timeout_s=… в строке, 5–30) (A-06).
+// Apps Script принимает setQueryTimeout не больше 30 с — больше даёт «Invalid argument» (проверено вживую, v2.21).
+const JDBC_TIMEOUT_S = 30;
+const JDBC_TIMEOUT_MAX_S = 30;
 
 const SQL_SOURCES = { SA360: true, BIGQUERY: true, JDBC: true };
 
@@ -1403,7 +1405,7 @@ function jdbc_(c) {
   const maxRows = numParam_(c.extra, 'max_rows', 100000, 1, 1000000, true);
   // A-06: тайм-аут запроса — не дольше оставшегося времени прогона (иначе долгий запрос съест лимит Apps Script)
   const left = RUN_DEADLINE ? Math.floor((RUN_DEADLINE - Date.now() - CHECK_MARGIN_MS) / 1000) : JDBC_TIMEOUT_S;
-  const timeout = Math.max(5, Math.min(numParam_(c.extra, 'timeout_s', JDBC_TIMEOUT_S, 5, 300, true), left));
+  const timeout = Math.max(5, Math.min(numParam_(c.extra, 'timeout_s', JDBC_TIMEOUT_S, 5, JDBC_TIMEOUT_MAX_S, true), left));
 
   const conn = Jdbc.getConnection(prof.url, prof.user || '', prof.password || '');
   try {

@@ -985,7 +985,8 @@ function jdbcEnv(rowsData, types) {
     return {
       setReadOnly: (v) => { log.readOnly = v; },
       createStatement: () => ({
-        setQueryTimeout: (sec) => { log.timeout = sec; },
+        // как в Apps Script: больше 30 с — Invalid argument
+        setQueryTimeout: (sec) => { if (sec > 30) throw new Error('Invalid argument'); log.timeout = sec; },
         setMaxRows: (n) => { log.maxRows = n; },
         executeQuery: (sql) => {
           log.sql = sql; let i = -1;
@@ -1999,12 +2000,13 @@ test('JDBC: тайм-аут запроса (не дольше оставшего
   env.props.script.JDBC_PROD = json({ url: 'jdbc:mysql://h:3306/db', user: 'u', password: 'p' });
   const run = (extra) => env.run(`jdbc_({account:'prod', from:'2026-10-01', to:'2026-10-02', raw:'SELECT 1', extra:${json(extra)}, dims:[], metrics:[]})`);
   run({});
-  assert.strictEqual(log.readOnly, true); assert.strictEqual(log.timeout, 120);
-  run({ timeout_s: '30' }); assert.strictEqual(log.timeout, 30);
-  env.run('RUN_DEADLINE = Date.now() + 60 * 1000');                          // до конца прогона минута — тайм-аут меньше
-  run({}); assert.ok(log.timeout <= 30 && log.timeout >= 5, String(log.timeout));
+  assert.strictEqual(log.readOnly, true); assert.strictEqual(log.timeout, 30);   // по умолчанию — максимум Apps Script
+  run({ timeout_s: '10' }); assert.strictEqual(log.timeout, 10);
+  env.run('RUN_DEADLINE = Date.now() + 40 * 1000');                          // до конца прогона 40 с — тайм-аут меньше
+  run({}); assert.ok(log.timeout <= 10 && log.timeout >= 5, String(log.timeout));
   env.run('RUN_DEADLINE = 0');
-  assert.throws(() => run({ timeout_s: '999' }), /timeout_s=999: целое число от 5 до 300/);
+  assert.throws(() => run({ timeout_s: '60' }), /timeout_s=60: целое число от 5 до 30/);   // раньше проходило и падало в Apps Script
+  assert.throws(() => run({ timeout_s: '999' }), /timeout_s=999: целое число от 5 до 30/);
 });
 
 test('Параметры проверяются до запроса: max_rows=abc / -5 / 1.5 — понятная ошибка (GSC, BigQuery, JDBC)', () => {

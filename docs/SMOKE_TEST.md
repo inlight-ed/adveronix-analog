@@ -55,7 +55,7 @@
 | TYPEFORM | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): responses, page_size 1000, before; только US-адрес API |
 | SA360 | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): v0 searchAds360:search, pageToken |
 | BIGQUERY | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): Jobs.query, dry run, maximumBytesBilled |
-| JDBC | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): Jdbc Apps Script, read-only, setQueryTimeout |
+| JDBC | 09-12-2026 | 2.21 | Claude + Э. Бондарев | ✅ Вживую: публичная PostgreSQL (RNAcentral), снимок 59 строк, 2 прогона без задвоения. На 2.20 — FAILED «Invalid argument» (тайм-аут > 30 с), исправлено в 2.21 |
 | DV360 | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): Bid Manager API v2 — последняя версия; метрики по умолчанию действуют |
 | CM360 | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): dfareporting v5 (v4 снята) |
 | GoogleAds.js | | | | |
