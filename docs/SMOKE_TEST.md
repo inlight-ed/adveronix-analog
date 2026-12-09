@@ -32,7 +32,7 @@
 | APPSFLYER, ADJUST, CALLRAIL, AIRTABLE, TYPEFORM | токен V2 (AppsFlyer); Airtable перезаписывает лист целиком |
 | SA360 | `{DATES}`, `login_customer_id` для менеджерского аккаунта |
 | BIGQUERY | статус показывает ГБ; `max_gb=0.01` на большой таблице — отказ до запуска |
-| JDBC | `timeout_s=5` на тяжёлом запросе — ошибка тайм-аута; запрос `UPDATE` — отказ |
+| JDBC | 09-12-2026 | 2.21 | Claude + Э. Бондарев | ✅ Вживую: публичная PostgreSQL (RNAcentral), снимок 59 строк, 2 прогона без задвоения. На 2.20 — FAILED «Invalid argument» (тайм-аут > 30 с), исправлено в 2.21 |
 | DV360, CM360 | ⏳ → готово в том же запуске; `schedule=daily` — второй прогон берёт готовый файл |
 | GoogleAds.js | запуск в «Скриптах Google Ads», лист заполняется, Telegram-алерт при ошибке |
 
