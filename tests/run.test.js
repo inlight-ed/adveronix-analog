@@ -907,7 +907,10 @@ function bqEnv() {
   const env = makeEnv();
   const calls = [];
   env.BigQuery = { Jobs: {
-    query: (req, project) => { calls.push(['query', project, req]); return { jobComplete: false, jobReference: { jobId: 'J1', location: 'asia-southeast1' } }; },
+    query: (req, project) => {
+      if (req.dryRun) { calls.dry = (calls.dry || []).concat([req]); return { totalBytesProcessed: String(env.bqBytes || 1024) }; }
+      calls.push(['query', project, req]); return { jobComplete: false, jobReference: { jobId: 'J1', location: 'asia-southeast1' } };
+    },
     getQueryResults: (project, jobId, opt) => {
       calls.push(['get', project, jobId, opt]);
       const schema = { fields: [{ name: 'date', type: 'DATE' }, { name: 'order_id', type: 'INT64' }, { name: 'revenue', type: 'NUMERIC' }, { name: 'paid', type: 'BOOL' }, { name: 'ts', type: 'TIMESTAMP' }, { name: 'sku', type: 'STRING' }] };
@@ -953,7 +956,9 @@ function jdbcEnv(rowsData, types) {
   env.Jdbc = { getConnection: (url, user, pass) => {
     log.conn = [url, user, pass];
     return {
+      setReadOnly: (v) => { log.readOnly = v; },
       createStatement: () => ({
+        setQueryTimeout: (sec) => { log.timeout = sec; },
         setMaxRows: (n) => { log.maxRows = n; },
         executeQuery: (sql) => {
           log.sql = sql; let i = -1;
@@ -1944,6 +1949,45 @@ test('CM360: созданный раньше отчёт с тем же имен�
   creates = 0;
   assert.strictEqual(env.run(call).rows.length, 2);
   assert.strictEqual(creates, 0);
+});
+
+// ---------- v2.17: расходы BigQuery, JDBC, проверка параметров (A-05, A-06, A-12) ----------
+test('BigQuery: пробный запуск оценивает объём; больше лимита — запрос не выполняется; лимит передаётся в BigQuery', () => {
+  const { env, calls } = bqEnv();
+  const run = (extra) => env.run(`bigQuery_({account:'my-project-1', from:'2026-10-01', to:'2026-10-02', raw:'SELECT * FROM t WHERE d BETWEEN {FROM} AND {TO}', extra:${json(extra)}, dims:[], metrics:[]})`);
+  env.bqBytes = 25 * Math.pow(1024, 3);                                      // запрос прочитал бы 25 ГБ
+  assert.throws(() => run({}), /прочитает ~25 ГБ — больше лимита 10 ГБ/);
+  assert.strictEqual(calls.length, 0);                                       // настоящий запрос не запускался
+  assert.strictEqual(calls.dry.length, 1); assert.strictEqual(calls.dry[0].dryRun, true);
+  run({ max_gb: '30' });                                                     // свой лимит в «Доп. параметрах»
+  assert.strictEqual(calls[0][2].maximumBytesBilled, String(30 * Math.pow(1024, 3)));
+  env.bqBytes = 1000;
+  run({});
+  assert.strictEqual(calls[calls.length - 3][2].maximumBytesBilled, String(10 * Math.pow(1024, 3)));   // по умолчанию 10 ГБ
+  assert.throws(() => run({ max_gb: 'много' }), /max_gb=много: число от 0.01/);
+});
+
+test('JDBC: тайм-аут запроса (не дольше оставшегося времени), соединение только для чтения', () => {
+  const { env, log } = jdbcEnv([['1']], [['n', 4]]);
+  env.props.script.JDBC_PROD = json({ url: 'jdbc:mysql://h:3306/db', user: 'u', password: 'p' });
+  const run = (extra) => env.run(`jdbc_({account:'prod', from:'2026-10-01', to:'2026-10-02', raw:'SELECT 1', extra:${json(extra)}, dims:[], metrics:[]})`);
+  run({});
+  assert.strictEqual(log.readOnly, true); assert.strictEqual(log.timeout, 120);
+  run({ timeout_s: '30' }); assert.strictEqual(log.timeout, 30);
+  env.run('RUN_DEADLINE = Date.now() + 60 * 1000');                          // до конца прогона минута — тайм-аут меньше
+  run({}); assert.ok(log.timeout <= 30 && log.timeout >= 5, String(log.timeout));
+  env.run('RUN_DEADLINE = 0');
+  assert.throws(() => run({ timeout_s: '999' }), /timeout_s=999: целое число от 5 до 300/);
+});
+
+test('Параметры проверяются до запроса: max_rows=abc / -5 / 1.5 — понятная ошибка (GSC, BigQuery, JDBC)', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  ['abc', '-5', '1.5', '0', '2000000'].forEach((v) =>
+    assert.throws(() => env.run(`searchConsole_({account:'sc-domain:x.kz', from:'2026-10-01', to:'2026-10-01', dims:[], metrics:[], level:'', extra:{max_rows:${json(v)}}})`), /max_rows=.*целое число от 1 до 1000000/, v));
+  assert.strictEqual(env.fetchLog.length, 0);                                // до площадки не дошло
+  assert.strictEqual(env.run(`numParam_({max_rows:'50 000'.replace(' ', '')}, 'max_rows', 1, 1, 1e6, true)`), 50000);
+  assert.strictEqual(env.run(`numParam_({}, 'max_rows', 7, 1, 1e6, true)`), 7);
+  assert.strictEqual(env.run(`numParam_({max_gb:'0,5'}, 'max_gb', 10, 0.01, 1e5, false)`), 0.5);
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

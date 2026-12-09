@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.16';
+const VERSION = '2.17';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -95,6 +95,11 @@ const CONNECTORS = {
 };
 
 // Источники, где колонка «Метрики / поля» — запрос целиком (SQL / язык запросов SA360), запятые не разбираются
+// BigQuery: сколько ГБ (ГиБ) может прочитать один запрос, если в строке не задан max_gb=… (A-05).
+const BQ_MAX_GB = 10;
+// JDBC: тайм-аут запроса по умолчанию, секунд (timeout_s=… в строке, 5–300) (A-06).
+const JDBC_TIMEOUT_S = 120;
+
 const SQL_SOURCES = { SA360: true, BIGQUERY: true, JDBC: true };
 
 // ===================== МЕНЮ =====================
@@ -787,7 +792,7 @@ function ga4_(c) {
 function searchConsole_(c) {
   if (!c.account) throw new Error('Укажите ресурс: sc-domain:example.com или https://example.com/');
   const dims = c.dims.length ? c.dims : ['date', 'query'];
-  const maxRows = Number(c.extra.max_rows || 100000);
+  const maxRows = numParam_(c.extra, 'max_rows', 100000, 1, 1000000, true);
   const url = 'https://searchconsole.googleapis.com/webmasters/v3/sites/' + encodeURIComponent(c.account) + '/searchAnalytics/query';
   const pageSize = 25000;
   const rows = [];
@@ -1214,10 +1219,21 @@ function bigQuery_(c) {
   if (!/^[a-z][a-z0-9-]{4,61}[a-z0-9]$/.test(c.account)) throw new Error('Укажите project id Google Cloud (например my-project-123)');
   if (!c.raw) throw new Error('Впишите SQL в колонку «Метрики / поля» целиком');
   const q = sqlWithPeriod_(c.raw, c);
-  const maxRows = Number(c.extra.max_rows || 100000);
+  const maxRows = numParam_(c.extra, 'max_rows', 100000, 1, 1000000, true);
+  const maxGb = numParam_(c.extra, 'max_gb', BQ_MAX_GB, 0.01, 100000, false);
+  const limitBytes = Math.floor(maxGb * Math.pow(1024, 3));
   const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
 
-  let res = BigQuery.Jobs.query({ query: q.sql, useLegacySql: false, maxResults: 10000, timeoutMs: 30000 }, c.account);
+  // A-05: max_rows ограничивает строки в таблице, но не объём, который BigQuery прочитает и выставит в счёт.
+  // Сначала бесплатный пробный запуск (dry run) — сколько данных прочитает запрос; больше лимита — не запускаем.
+  const dry = BigQuery.Jobs.query({ query: q.sql, useLegacySql: false, dryRun: true }, c.account);
+  const bytes = Number(dry.totalBytesProcessed || 0);
+  if (bytes > limitBytes) {
+    throw new Error('BigQuery: запрос прочитает ~' + gb_(bytes) + ' ГБ — больше лимита ' + gb_(limitBytes) + ' ГБ. ' +
+      'Отфильтруйте по колонке партиции/дате ({FROM}/{TO}), выберите меньше колонок или поднимите max_gb=… в «Доп. параметрах».');
+  }
+  // и жёсткий предел на стороне BigQuery: если оценка ошиблась, запрос завершится ошибкой, а не большим счётом
+  let res = BigQuery.Jobs.query({ query: q.sql, useLegacySql: false, maxResults: 10000, timeoutMs: 30000, maximumBytesBilled: String(limitBytes) }, c.account);
   const ref = res.jobReference || {};
   const opt = extraOpt => Object.assign({ maxResults: 10000, timeoutMs: 30000 }, ref.location ? { location: ref.location } : {}, extraOpt);
   while (!res.jobComplete) {   // долгий запрос: ждём; не уложились в бюджет — строка продолжится через минуту
@@ -1239,11 +1255,14 @@ function bigQuery_(c) {
     take(p);
     pageToken = p.pageToken;
   }
-  const t = { headers: headers, rows: rows.slice(0, maxRows) };
+  const t = { headers: headers, rows: rows.slice(0, maxRows), info: { bytes: bytes } };
   if (rows.length > maxRows || pageToken) t.warning = 'BigQuery: обрезано до ' + maxRows + ' строк (max_rows) — данные неполные';
   if (q.snapshot) t.replace = true;
   return t;
 }
+
+/** Байты → гигабайты (ГиБ, как в счёте BigQuery), два знака. */
+function gb_(bytes) { return String(Math.round(bytes / Math.pow(1024, 3) * 100) / 100).replace('.', ','); }
 
 /** Значение BigQuery → ячейка. Целые длиннее 15 цифр остаются строкой (иначе Sheets потеряет точность). */
 function bqCell_(v, type, tz) {
@@ -1277,11 +1296,18 @@ function jdbc_(c) {
   let prof;
   try { prof = JSON.parse(raw); } catch (ignore) { throw new Error('Подключение ' + name + ' повреждено — задайте его заново.'); }
   const q = sqlWithPeriod_(c.raw, c);
-  const maxRows = Number(c.extra.max_rows || 100000);
+  const maxRows = numParam_(c.extra, 'max_rows', 100000, 1, 1000000, true);
+  // A-06: тайм-аут запроса — не дольше оставшегося времени прогона (иначе долгий запрос съест лимит Apps Script)
+  const left = RUN_DEADLINE ? Math.floor((RUN_DEADLINE - Date.now() - CHECK_MARGIN_MS) / 1000) : JDBC_TIMEOUT_S;
+  const timeout = Math.max(5, Math.min(numParam_(c.extra, 'timeout_s', JDBC_TIMEOUT_S, 5, 300, true), left));
 
   const conn = Jdbc.getConnection(prof.url, prof.user || '', prof.password || '');
   try {
+    // соединение только для чтения: драйвер (PostgreSQL, MySQL) запрещает изменения на своей стороне.
+    // Это дополнительная мера — основная по-прежнему пользователь базы только с правом SELECT.
+    try { conn.setReadOnly(true); } catch (e) { console.warn('JDBC: драйвер не поддерживает режим только для чтения: ' + e.message); }
     const stmt = conn.createStatement();
+    stmt.setQueryTimeout(timeout);
     stmt.setMaxRows(maxRows + 1);   // +1 — чтобы заметить обрезку
     const rs = stmt.executeQuery(q.sql);
     const meta = rs.getMetaData();
@@ -2643,6 +2669,20 @@ function fetchJson_(url, options) {
 /** Ошибка, после которой неизвестно, выполнила ли площадка запрос (5xx, обрыв): не 4xx-отказ. */
 function isAmbiguous_(e) {
   return !/^HTTP 4\d\d/.test(String(e && e.message || e)) && !/^HTTP 429/.test(String(e && e.message || e));
+}
+
+/**
+ * Числовой параметр из «Доп. параметров» с проверкой до запроса к площадке (A-12):
+ * max_rows=abc или max_rows=-5 — понятная ошибка, а не NaN в запросе.
+ */
+function numParam_(extra, key, def, min, max, integer) {
+  const raw = extra[key];
+  if (raw === undefined || String(raw).trim() === '') return def;
+  const n = Number(String(raw).trim().replace(',', '.'));
+  if (!isFinite(n) || n < min || n > max || (integer && Math.floor(n) !== n)) {
+    throw new Error(key + '=' + raw + ': ' + (integer ? 'целое ' : '') + 'число от ' + min + ' до ' + max);
+  }
+  return n;
 }
 
 function errorText_(json, text) {
