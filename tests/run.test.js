@@ -1035,7 +1035,7 @@ test('DV360: groupBys/filters, свои даты, run → reportId, файл и�
   assert.deepStrictEqual(JSON.parse(json(t.rows)), [
     ['2026-10-01', 'Brand', '123456', 'IO-1', 1000, 10, 5.5],
     ['2026-10-02', 'Brand', '123456', 'IO, 2', 2000, 20, 7]]);                // итоги и сведения об отчёте отброшены
-  assert.ok(!Object.keys(env.props.script).some((k) => k.startsWith('ASYNC_')));
+  assert.ok(!Object.keys(env.props.user).some((k) => k.startsWith('ASYNC_')));
   assert.throws(() => env.run(`dv360_({account:'abc', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`), /только цифры/);
 });
 
@@ -1070,10 +1070,10 @@ test('Ожидание отчёта: предел 90 минут → ошибка
   const st = dvRoutes(env, 1e9);
   const c = `{account:'123456', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}}`;
   assert.throws(() => env.run(`dv360_(${c})`), /ASYNC_PENDING/);
-  const key = Object.keys(env.props.script).find((k) => k.startsWith('ASYNC_DV360_'));
-  const job = JSON.parse(env.props.script[key]); job.created -= 91 * 60 * 1000; env.props.script[key] = json(job);
+  const key = Object.keys(env.props.user).find((k) => k.startsWith('ASYNC_DV360_'));
+  const job = JSON.parse(env.props.user[key]); job.created -= 91 * 60 * 1000; env.props.user[key] = json(job);
   assert.throws(() => env.run(`dv360_(${c})`), /не сформировался за 90 мин/);
-  assert.ok(!(key in env.props.script)); assert.strictEqual(st.deleted, 1);
+  assert.ok(!(key in env.props.user)); assert.strictEqual(st.deleted, 1);
 
   const { env: e2, cfg } = ga4Env();
   e2.AnalyticsData.Properties.runReport = () => { throw new Error('TIME_BUDGET'); };
@@ -1101,7 +1101,7 @@ test('CM360: профиль по умолчанию, отчёт v5, ожидан
   env.routes.push({ match: (u) => u === API + 'reports/9/files/5', reply: () => ({ body: { status: ++polls < 3 ? 'PROCESSING' : 'REPORT_AVAILABLE' } }) });
   env.routes.push({ match: (u) => u === API + 'reports/9/files/5?alt=media', reply: { body: CM_CSV } });
   const t = untilReady(env, `cm360_({account:'', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
-  assert.strictEqual(env.props.script.CM360_PROFILE, '42');                 // профиль запомнен
+  assert.strictEqual(env.props.user.CM360_PROFILE, '42');                 // профиль запомнен
   assert.strictEqual(env.fetchLog.filter((f) => f.url === API + 'userprofiles').length, 1);
   assert.deepStrictEqual(body.criteria, { dateRange: { startDate: '2026-10-01', endDate: '2026-10-02' }, dimensions: [{ name: 'date' }, { name: 'campaign' }], metricNames: ['impressions', 'clicks', 'mediaCost'] });
   assert.strictEqual(body.format, 'CSV'); assert.strictEqual(body.type, 'STANDARD');
@@ -1206,8 +1206,8 @@ test('DV360 schedule=daily: отчёт с расписанием создаёт�
   assert.deepStrictEqual(env.run(`scheduleRange_({extra:{schedule:'daily'}, period:'YESTERDAY'}, 'DV360')`), 'PREVIOUS_DAY');
   // отчёт площадки «завис» в RUNNING — через 90 минут ожидания понятная ошибка, а не вечное «⏳»
   st.reports = [{ metadata: { status: { state: 'RUNNING' } } }];
-  const key = Object.keys(env.props.script).find((k) => k.startsWith('SCHED_DV360_'));
-  const sched = JSON.parse(env.props.script[key]); sched.runAt = 0; sched.waitAt = Date.now() - 91 * 60 * 1000; env.props.script[key] = json(sched);
+  const key = Object.keys(env.props.user).find((k) => k.startsWith('SCHED_DV360_'));
+  const sched = JSON.parse(env.props.user[key]); sched.runAt = 0; sched.waitAt = Date.now() - 91 * 60 * 1000; env.props.user[key] = json(sched);
   const runsBefore = st.runs;
   assert.throws(() => env.run(c('LAST_7_DAYS', 'FILTER_DATE,FILTER_LINE_ITEM')), /не сформировался за 90 мин/);
   assert.strictEqual(st.runs, runsBefore);                                   // пока площадка формирует — сами не запускаем
@@ -1234,6 +1234,55 @@ test('CM360 schedule=daily: расписание DAILY, относительны
   files.push({ id: '7', status: 'REPORT_AVAILABLE', dateRange: { startDate: p.from, endDate: p.to } });
   assert.strictEqual(env.run(call).rows.length, 2);
   assert.strictEqual(runs, 1);
+});
+
+// ---------- v2.8.1 ----------
+test('Задания и профиль CM360 — у каждого пользователя свои (не общий кэш команды)', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const API = 'https://dfareporting.googleapis.com/dfareporting/v5/';
+  let profile = '42';
+  env.routes.push({ match: (u) => u === API + 'userprofiles', reply: () => ({ body: { items: [{ profileId: profile }] } }) });
+  env.routes.push({ match: (u) => /userprofiles\/\d+\/reports$/.test(u), reply: { body: { id: '9' } } });
+  env.routes.push({ match: (u) => u.includes('/run?synchronous=true'), reply: { body: { id: '5', status: 'PROCESSING' } } });
+  env.routes.push({ match: (u) => u === API + 'reports/9/files/5', reply: { body: { status: 'PROCESSING' } } });
+  const call = `cm360_({account:'', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`;
+  assert.throws(() => env.run(call), /ASYNC_PENDING/);
+  assert.strictEqual(env.props.user.CM360_PROFILE, '42');
+  assert.ok(!('CM360_PROFILE' in env.props.script));                       // общие свойства скрипта не трогаем
+  assert.ok(Object.keys(env.props.user).some((k) => k.startsWith('ASYNC_CM360_')));
+  assert.ok(!Object.keys(env.props.script).some((k) => k.startsWith('ASYNC_')));
+  // другой участник команды (другие свойства пользователя) — свой профиль и своё задание
+  const other = {}; env.PropertiesService.getUserProperties = () => ({
+    getProperty: (k) => (k in other ? other[k] : null), setProperty: (k, v) => { other[k] = String(v); },
+    deleteProperty: (k) => { delete other[k]; }, getKeys: () => Object.keys(other) });
+  profile = '77';
+  assert.throws(() => env.run(call), /ASYNC_PENDING/);
+  assert.strictEqual(other.CM360_PROFILE, '77');
+  assert.ok(env.fetchLog.some((f) => f.url === API + 'userprofiles/77/reports'));
+});
+
+test('CM360 synchronous: обрыв/5xx — без повтора запуска, файл находится по списку; 4xx — сразу ошибка', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const API = 'https://dfareporting.googleapis.com/dfareporting/v5/';
+  let runs = 0, mode = 'throw';
+  env.routes.push({ match: (u, o) => o.method === 'delete', reply: { body: '' } });
+  env.routes.push({ match: (u) => u === API + 'userprofiles/42/reports', reply: { body: { id: '9' } } });
+  env.routes.push({ match: (u) => u.endsWith('/run?synchronous=true'), reply: () => {
+    runs++;
+    if (mode === 'throw') throw new Error('Timeout: ' + API);
+    if (mode === '503') return { code: 503, body: { error: { message: 'backend' } } };
+    return { code: 400, body: { error: { message: 'Invalid metric: foo' } } };
+  } });
+  env.routes.push({ match: (u) => u.startsWith(API + 'userprofiles/42/reports/9/files?'), reply: { body: { items: [{ id: '5', status: 'PROCESSING' }] } } });
+  env.routes.push({ match: (u) => u === API + 'reports/9/files/5', reply: { body: { status: 'REPORT_AVAILABLE' } } });
+  env.routes.push({ match: (u) => u === API + 'reports/9/files/5?alt=media', reply: { body: CM_CSV } });
+  const call = (m) => `cm360_({account:'42', from:'2026-10-01', to:'2026-10-0${m}', level:'', dims:[], metrics:[], extra:{}})`;
+  const t = env.run(call(2));                                                // обрыв соединения при запуске
+  assert.strictEqual(t.rows.length, 2); assert.strictEqual(runs, 1);
+  mode = '503';
+  assert.strictEqual(env.run(call(3)).rows.length, 2); assert.strictEqual(runs, 2);   // 5xx — тоже один запуск, без повторов
+  mode = '400';
+  assert.throws(() => env.run(call(4)), /CM360: HTTP 400: Invalid metric: foo/);
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

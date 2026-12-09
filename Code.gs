@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.8';
+const VERSION = '2.8.1';
 
 const CONFIG_SHEET = 'Отчёты';
 const META_API_VERSION = 'v26.0';
@@ -367,11 +367,12 @@ function startRun_(fresh) {
   RUN_ID = (!fresh && props.getProperty('RUN_ID')) || Utilities.getUuid();
   props.setProperty('RUN_ID', RUN_ID);
   if (fresh) {   // забытые задания асинхронных отчётов (параметры строки поменялись) — удаляем через сутки
-    props.getKeys().forEach(k => {
+    const up = PropertiesService.getUserProperties();
+    up.getKeys().forEach(k => {
       if (k.indexOf('ASYNC_') !== 0) return;
       let job = null;
-      try { job = JSON.parse(props.getProperty(k)); } catch (ignore) {}
-      if (!job || Date.now() - (job.created || 0) > 864e5) props.deleteProperty(k);
+      try { job = JSON.parse(up.getProperty(k)); } catch (ignore) {}
+      if (!job || Date.now() - (job.created || 0) > 864e5) up.deleteProperty(k);
     });
   }
 }
@@ -1164,6 +1165,8 @@ function jdbcCell_(s, type) {
 // и сразу уступает ход следующей (статус «⏳»): площадка готовит все отчёты параллельно. В конце прогона
 // скрипт, пока есть время, перепроверяет ждущие строки каждые ~15 с, затем — триггером через минуту, до 90 минут.
 // Режим schedule=daily: отчёт с ежедневным расписанием на площадке — к утреннему обновлению он уже готов.
+// Задания, расписания и профиль CM360 хранятся в свойствах ПОЛЬЗОВАТЕЛЯ: отчёт на площадке принадлежит тому
+// аккаунту Google, который его создал, и у участников команды могут быть разные доступы и профили.
 
 const ASYNC_POLL_MS = 15 * 1000;           // пауза между перепроверками ждущих строк внутри запуска
 const ASYNC_MAX_MS = 90 * 60 * 1000;       // предел ожидания одного отчёта
@@ -1182,7 +1185,7 @@ function hash_(s) {
  * api = { name, create() → job, poll(job) → 'DONE' | 'RUNNING' | 'FAILED', fetch(job) → текст, cleanup(job) }
  */
 function asyncReport_(api, params) {
-  const props = PropertiesService.getScriptProperties();
+  const props = PropertiesService.getUserProperties();
   const key = 'ASYNC_' + api.name + '_' + hash_(JSON.stringify(params));
   let job = null;
   try { job = JSON.parse(props.getProperty(key) || 'null'); } catch (ignore) {}
@@ -1220,7 +1223,7 @@ function asyncReport_(api, params) {
  * api = { name, create() → st, run(st), latest(st) → { state, fresh, ... }, fetch(st, latest) → текст, remove(st) }
  */
 function scheduledReport_(api, slot, def) {
-  const props = PropertiesService.getScriptProperties();
+  const props = PropertiesService.getUserProperties();
   const key = 'SCHED_' + api.name + '_' + hash_(slot);
   let st = null;
   try { st = JSON.parse(props.getProperty(key) || 'null'); } catch (ignore) {}
@@ -1394,10 +1397,10 @@ const CM360_API = 'https://dfareporting.googleapis.com/dfareporting/v5/';
 function cm360_(c) {
   const auth = () => ({ Authorization: 'Bearer ' + ScriptApp.getOAuthToken() });
   const post = (url, body) => fetchJson_(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body || {}), headers: auth() });
-  const props = PropertiesService.getScriptProperties();
+  const props = PropertiesService.getUserProperties();   // у каждого участника — свой профиль CM360
   let profileId = c.account.replace(/\s+/g, '');
   if (profileId && !/^\d+$/.test(profileId)) throw new Error('CM360: profile id — только цифры');
-  if (!profileId) {   // профиль по умолчанию запоминаем, чтобы не запрашивать список при каждом прогоне
+  if (!profileId) {   // профиль по умолчанию запоминаем (для этого пользователя), чтобы не запрашивать список каждый раз
     profileId = props.getProperty('CM360_PROFILE') || '';
     if (!profileId) {
       const items = fetchJson_(CM360_API + 'userprofiles', { headers: auth() }).items || [];
@@ -1410,8 +1413,27 @@ function cm360_(c) {
   const metrics = c.metrics.length ? c.metrics : ['impressions', 'clicks', 'mediaCost'];
   const rel = scheduleRange_(c, 'CM360');
   const base = CM360_API + 'userprofiles/' + profileId + '/reports';
-  // synchronous=true: небольшой отчёт площадка отдаёт сразу, большой — продолжает формировать как обычно
-  const run = reportId => post(base + '/' + reportId + '/run?synchronous=true', {});
+  // synchronous=true: небольшой отчёт площадка отдаёт сразу, большой — продолжает формировать как обычно.
+  // Один запрос без повторов (повтор POST /run запустил бы отчёт ещё раз). Обрыв соединения или 5xx — не ошибка:
+  // отчёт, скорее всего, уже запущен, файл найдём по списку файлов. Ошибки 4xx (неверные разбивки) показываем сразу.
+  const run = reportId => {
+    let resp;
+    try {
+      resp = UrlFetchApp.fetch(base + '/' + reportId + '/run?synchronous=true',
+        { method: 'post', contentType: 'application/json', payload: '{}', headers: auth(), muteHttpExceptions: true });
+    } catch (e) {
+      console.warn('CM360 run: нет ответа (' + e.message + ') — проверю файл по списку');
+      return { id: '' };
+    }
+    const code = resp.getResponseCode(), text = resp.getContentText();
+    if (code >= 500 || code === 429) { console.warn('CM360 run: HTTP ' + code + ' — проверю файл по списку'); return { id: '' }; }
+    let j = null;
+    try { j = JSON.parse(text); } catch (ignore) {}
+    if (code >= 400 || !j) throw new Error('CM360: HTTP ' + code + ': ' + (j ? errorText_(j, text) : text.slice(0, 300)));
+    return j;
+  };
+  // последний файл отчёта (если run не вернул id файла)
+  const latestFile = reportId => (fetchJson_(base + '/' + reportId + '/files?sortField=LAST_MODIFIED_TIME&sortOrder=DESCENDING&maxResults=1', { headers: auth() }).items || [])[0];
   const download = (reportId, fileId) => fetchText_(CM360_API + 'reports/' + reportId + '/files/' + fileId + '?alt=media', { headers: auth() });
   const stateOf = f => f.status === 'REPORT_AVAILABLE' ? 'DONE' : f.status === 'PROCESSING' || f.status === 'QUEUED' ? 'RUNNING' : 'FAILED';
   const criteria = dr => ({ dateRange: dr, dimensions: dims.map(n => ({ name: n })), metricNames: metrics });
@@ -1435,7 +1457,7 @@ function cm360_(c) {
       },
       run: st => run(st.reportId),
       latest: st => {
-        const f = (fetchJson_(base + '/' + st.reportId + '/files?sortField=LAST_MODIFIED_TIME&sortOrder=DESCENDING&maxResults=1', { headers: auth() }).items || [])[0];
+        const f = latestFile(st.reportId);
         if (!f) return { state: 'NONE' };
         const dr = f.dateRange || {};
         return { state: stateOf(f), fresh: dr.startDate === c.from && dr.endDate === c.to, fileId: String(f.id) };
@@ -1458,7 +1480,14 @@ function cm360_(c) {
         const file = run(rep.id);
         return { profileId: profileId, reportId: String(rep.id), fileId: String(file.id || '') };
       },
-      poll: job => stateOf(fetchJson_(CM360_API + 'reports/' + job.reportId + '/files/' + job.fileId, { headers: auth() })),
+      poll: job => {
+        if (!job.fileId) {   // run оборвался — ищем запущенный файл по списку
+          const f = latestFile(job.reportId);
+          if (!f) return 'RUNNING';
+          job.fileId = String(f.id);
+        }
+        return stateOf(fetchJson_(CM360_API + 'reports/' + job.reportId + '/files/' + job.fileId, { headers: auth() }));
+      },
       fetch: job => download(job.reportId, job.fileId),
       cleanup: job => googleDelete_(CM360_API + 'userprofiles/' + job.profileId + '/reports/' + job.reportId)
     }, report);
