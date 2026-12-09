@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.7';
+const VERSION = '2.8';
 
 const CONFIG_SHEET = 'Отчёты';
 const META_API_VERSION = 'v26.0';
@@ -333,12 +333,26 @@ function runLocked_(startRow, onlyRows) {
     if (res && res.error) pushError_('Строка ' + r + ' [' + row[COL.SOURCE - 1] + ' → ' + row[COL.SHEET - 1] + ']: ' + res.error);
   }
 
+  // пока есть время — перепроверяем ждущие строки сами (площадки готовят отчёты параллельно), не дожидаясь триггера
+  while (pending.length && RUN_DEADLINE - Date.now() > ROW_TIME_RESERVE_MS + ASYNC_POLL_MS) {
+    Utilities.sleep(ASYNC_POLL_MS);
+    const still = [];
+    for (const r of pending) {
+      const row = sh.getRange(r, 1, 1, HEADERS.length).getValues()[0];
+      if (row[COL.ON - 1] !== true || !String(row[COL.SOURCE - 1]).trim()) continue;
+      const res = runRow_(sh, r, row);
+      if (res === 'PENDING' || res === 'RESUME') still.push(r);
+      else if (res && res.error) pushError_('Строка ' + r + ' [' + row[COL.SOURCE - 1] + ' → ' + row[COL.SHEET - 1] + ']: ' + res.error);
+    }
+    pending = still;
+  }
+
   props.deleteProperty('RESUME_ROW');
   savePending();
   if (pending.length) {   // остались отчёты, которые площадка ещё формирует — перепроверим только их
     deleteTriggersFor_('continueRefresh');
     ScriptApp.newTrigger('continueRefresh').timeBased().after(PENDING_RECHECK_MS).create();
-    toast_('Ждём отчёты площадок (строки ' + pending.join(', ') + ') — перепроверю через пару минут.');
+    toast_('Ждём отчёты площадок (строки ' + pending.join(', ') + ') — перепроверю через минуту.');
     return;
   }
   deleteTriggersFor_('continueRefresh');
@@ -383,7 +397,12 @@ function refreshSelected() {
     // повтор после ⏸ продолжает прежний прогон (тот же офлайн-отчёт Директа), иначе — новый
     startRun_(!PropertiesService.getScriptProperties().getProperty('ATT_' + r));
     const row = sh.getRange(r, 1, 1, HEADERS.length).getValues()[0];
-    runRow_(sh, r, row, true);   // при нехватке времени статус ⏸ попросит повторить вручную
+    let res = runRow_(sh, r, row, true);   // при нехватке времени статус ⏸ попросит повторить вручную
+    // отчёт DV360/CM360 ещё формируется — подождём его в этом же запуске, пока есть время
+    while (res === 'PENDING' && RUN_DEADLINE - Date.now() > ROW_TIME_RESERVE_MS + ASYNC_POLL_MS) {
+      Utilities.sleep(ASYNC_POLL_MS);
+      res = runRow_(sh, r, sh.getRange(r, 1, 1, HEADERS.length).getValues()[0], true);
+    }
   } finally { lock.releaseLock(); }
 }
 
@@ -411,7 +430,7 @@ function runRow_(sh, r, row, manual) {
       if (attempts > 1) props.setProperty(attKey, String(attempts - 1)); else props.deleteProperty(attKey);
       sh.getRange(r, COL.STATUS).setValue(manual
         ? '⏳ Площадка формирует отчёт — нажмите «Обновить выбранную строку» ещё раз через пару минут'
-        : '⏳ Площадка формирует отчёт — проверю через пару минут (до ' + Math.round(ASYNC_MAX_MS / 60000) + ' мин)');
+        : '⏳ Площадка формирует отчёт — проверю через минуту (до ' + Math.round(ASYNC_MAX_MS / 60000) + ' мин)');
       SpreadsheetApp.flush();
       return 'PENDING';
     }
@@ -462,6 +481,7 @@ function parseRow_(row) {
     sheet: String(row[COL.SHEET - 1] || '').trim() || source,
     from: period.from,
     to: period.to,
+    period: (String(row[COL.PERIOD - 1] || '').trim() || 'LAST_30_DAYS').toUpperCase().replace(/\s+/g, ''),
     level: String(row[COL.LEVEL - 1] || '').trim(),
     dims: splitList_(row[COL.DIMS - 1]),
     metrics: SQL_SOURCES[source] ? [] : splitList_(row[COL.METRICS - 1]),
@@ -1140,11 +1160,15 @@ function jdbcCell_(s, type) {
 }
 
 // ===================== АСИНХРОННЫЕ ОТЧЁТЫ (DV360, CM360) =====================
+// Площадка формирует отчёт от минут до часа. Чтобы не ждать отчёты по очереди, строка только заказывает отчёт
+// и сразу уступает ход следующей (статус «⏳»): площадка готовит все отчёты параллельно. В конце прогона
+// скрипт, пока есть время, перепроверяет ждущие строки каждые ~15 с, затем — триггером через минуту, до 90 минут.
+// Режим schedule=daily: отчёт с ежедневным расписанием на площадке — к утреннему обновлению он уже готов.
 
-const ASYNC_POLL_MS = 10 * 1000;           // пауза между проверками готовности внутри запуска
-const ASYNC_WAIT_MS = 60 * 1000;           // сколько ждём отчёт внутри одного запуска, потом — «⏳» и дальше по строкам
+const ASYNC_POLL_MS = 15 * 1000;           // пауза между перепроверками ждущих строк внутри запуска
 const ASYNC_MAX_MS = 90 * 60 * 1000;       // предел ожидания одного отчёта
-const PENDING_RECHECK_MS = 2 * 60 * 1000;  // через сколько перепроверять строки «⏳»
+const PENDING_RECHECK_MS = 60 * 1000;      // через сколько перепроверять строки «⏳» следующим запуском
+const SCHEDULE_RENEW_MS = 330 * 864e5;     // расписание на площадке создаётся на год и обновляется заранее
 
 /** Короткий хэш строки (16 hex-символов SHA-256). */
 function hash_(s) {
@@ -1153,9 +1177,8 @@ function hash_(s) {
 }
 
 /**
- * Отчёт, который площадка формирует асинхронно (от минут до часа).
- * Задание создаётся один раз и запоминается по хэшу параметров: следующие запуски проверяют то же задание.
- * Не готово — исключение ASYNC_PENDING: строка получает «⏳», прогон идёт дальше, строка перепроверяется позже.
+ * Разовый отчёт: создаётся один раз и запоминается по хэшу параметров, каждый вызов проверяет его один раз.
+ * Готов — текст файла; не готов — исключение ASYNC_PENDING (строка «⏳», прогон идёт дальше).
  * api = { name, create() → job, poll(job) → 'DONE' | 'RUNNING' | 'FAILED', fetch(job) → текст, cleanup(job) }
  */
 function asyncReport_(api, params) {
@@ -1173,26 +1196,83 @@ function asyncReport_(api, params) {
     job.created = Date.now();
     props.setProperty(key, JSON.stringify(job));
   }
-  const until = Math.min(Date.now() + ASYNC_WAIT_MS, RUN_DEADLINE ? RUN_DEADLINE - CHECK_MARGIN_MS : Infinity);
-  while (true) {
-    checkTime_();
-    const state = api.poll(job);
-    if (state === 'DONE') {
-      const text = api.fetch(job);
-      props.deleteProperty(key);
-      try { api.cleanup(job); } catch (ignore) {}
-      return text;
-    }
-    if (state === 'FAILED') {
-      props.deleteProperty(key);
-      try { api.cleanup(job); } catch (ignore) {}
-      throw new Error(api.name + ': площадка не смогла сформировать отчёт — проверьте совместимость разбивок и метрик');
-    }
-    props.setProperty(key, JSON.stringify(job));   // poll мог дописать в job идентификаторы
-    if (Date.now() + ASYNC_POLL_MS > until) throw new Error('ASYNC_PENDING');
-    Utilities.sleep(ASYNC_POLL_MS);
+  checkTime_();
+  const state = api.poll(job);
+  if (state === 'DONE') {
+    const text = api.fetch(job);
+    props.deleteProperty(key);
+    try { api.cleanup(job); } catch (ignore) {}
+    return text;
   }
+  if (state === 'FAILED') {
+    props.deleteProperty(key);
+    try { api.cleanup(job); } catch (ignore) {}
+    throw new Error(api.name + ': площадка не смогла сформировать отчёт — проверьте совместимость разбивок и метрик');
+  }
+  props.setProperty(key, JSON.stringify(job));   // poll мог дописать в job идентификаторы
+  throw new Error('ASYNC_PENDING');
 }
+
+/**
+ * Отчёт по расписанию (schedule=daily): создаётся на площадке один раз на «место» (источник, аккаунт, лист, тип)
+ * и формируется площадкой каждый день сам. Скрипт берёт последний готовый файл; если он за другой период
+ * (расписание ещё не сработало сегодня) — запускает отчёт сам и ждёт как обычно.
+ * api = { name, create() → st, run(st), latest(st) → { state, fresh, ... }, fetch(st, latest) → текст, remove(st) }
+ */
+function scheduledReport_(api, slot, def) {
+  const props = PropertiesService.getScriptProperties();
+  const key = 'SCHED_' + api.name + '_' + hash_(slot);
+  let st = null;
+  try { st = JSON.parse(props.getProperty(key) || 'null'); } catch (ignore) {}
+  if (st && (st.def !== def || Date.now() - st.created > SCHEDULE_RENEW_MS)) {   // поменяли разбивки / истекает год
+    try { api.remove(st); } catch (ignore) {}
+    st = null;
+  }
+  const save = () => props.setProperty(key, JSON.stringify(st));
+  if (!st) {
+    st = api.create();   // создаёт отчёт с расписанием и сразу запускает его, чтобы данные были уже сегодня
+    st.def = def; st.created = Date.now(); st.runAt = Date.now(); st.waitAt = Date.now();
+    save();
+  }
+  checkTime_();
+  const last = api.latest(st);
+  const done = () => { st.runAt = 0; st.waitAt = 0; save(); };
+  if (last.state === 'DONE' && last.fresh) { done(); return api.fetch(st, last); }
+  if (last.state === 'FAILED' && last.fresh) {
+    done();
+    throw new Error(api.name + ': площадка не смогла сформировать отчёт — проверьте совместимость разбивок и метрик');
+  }
+  if (!st.waitAt) st.waitAt = Date.now();   // начало ожидания — для предела в 90 минут
+  if (Date.now() - st.waitAt > ASYNC_MAX_MS) {
+    done();
+    throw new Error(api.name + ': отчёт не сформировался за ' + Math.round(ASYNC_MAX_MS / 60000) + ' мин — сузьте период или разбивки');
+  }
+  // сегодняшнего файла нет и площадка его не формирует — запускаем сами (один раз за ожидание)
+  if (!st.runAt && last.state !== 'RUNNING') { api.run(st); st.runAt = Date.now(); }
+  save();
+  throw new Error('ASYNC_PENDING');
+}
+
+/** Период строки → относительный период площадки для schedule=daily. */
+const SCHEDULE_RANGES = {
+  YESTERDAY: { DV360: 'PREVIOUS_DAY', CM360: 'YESTERDAY' },
+  LAST_7_DAYS: 'LAST_7_DAYS', LAST_14_DAYS: 'LAST_14_DAYS', LAST_30_DAYS: 'LAST_30_DAYS', LAST_60_DAYS: 'LAST_60_DAYS',
+  LAST_90_DAYS: 'LAST_90_DAYS', LAST_365_DAYS: 'LAST_365_DAYS',
+  THIS_MONTH: 'MONTH_TO_DATE', LAST_MONTH: 'PREVIOUS_MONTH', THIS_YEAR: 'YEAR_TO_DATE'
+};
+
+/** null — разовый отчёт за свои даты; иначе относительный период площадки (для schedule=daily). */
+function scheduleRange_(c, platform) {
+  const mode = String(c.extra.schedule || '').toLowerCase();
+  if (!mode) return null;
+  if (mode !== 'daily') throw new Error(platform + ': schedule — только daily');
+  const r = SCHEDULE_RANGES[c.period];
+  if (!r) throw new Error(platform + ': для schedule=daily период должен быть одним из: ' + Object.keys(SCHEDULE_RANGES).join(', '));
+  return typeof r === 'string' ? r : r[platform];
+}
+
+function dateObj_(s) { const p = s.split('-').map(Number); return { year: p[0], month: p[1], day: p[2] }; }
+function dateStr_(d) { return d ? d.year + '-' + ('0' + d.month).slice(-2) + '-' + ('0' + d.day).slice(-2) : ''; }
 
 /** Запрос к Google API без разбора ответа (удаление временных отчётов). */
 function googleDelete_(url) {
@@ -1231,44 +1311,79 @@ function dv360_(c) {
     try { filters = JSON.parse(c.extra.filters); } catch (ignore) { throw new Error('DV360: filters должен быть JSON-массивом [{"type":"FILTER_PARTNER","value":"123"}]'); }
   }
   if (!filters.length) throw new Error('DV360: укажите ID рекламодателя или filters в «Доп. параметрах»');
-  const ymd = s => { const p = s.split('-').map(Number); return { year: p[0], month: p[1], day: p[2] }; };
-  const query = {
-    metadata: {
-      title: 'gs_' + hash_(JSON.stringify([filters, dims, metrics, c.from, c.to])),
-      dataRange: { range: 'CUSTOM_DATES', customStartDate: ymd(c.from), customEndDate: ymd(c.to) },
-      format: 'CSV'
-    },
-    params: { type: c.level || 'STANDARD', groupBys: dims, filters: filters, metrics: metrics },
-    schedule: { frequency: 'ONE_TIME' }
-  };
+  const rel = scheduleRange_(c, 'DV360');
   const auth = () => ({ Authorization: 'Bearer ' + ScriptApp.getOAuthToken() });
   const post = (url, body) => fetchJson_(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body || {}), headers: auth() });
+  const params = { type: c.level || 'STANDARD', groupBys: dims, filters: filters, metrics: metrics };
+  // ссылка на файл в Cloud Storage уже подписана — токен туда не отправляем
+  const download = url => {
+    if (!/^https:\/\/storage\.googleapis\.com\//.test(url || '')) throw new Error('DV360: неожиданная ссылка на файл отчёта');
+    return fetchText_(url, {});
+  };
+  const stateOf = rep => { const s = rep && rep.metadata && rep.metadata.status && rep.metadata.status.state; return s === 'DONE' ? 'DONE' : s === 'FAILED' ? 'FAILED' : 'RUNNING'; };
 
-  const text = asyncReport_({
-    name: 'DV360',
-    create: () => {
-      const q = post(DV360_API + 'queries', query);
-      if (!q.queryId) throw new Error('DV360: площадка не вернула queryId');
-      const rep = post(DV360_API + 'queries/' + q.queryId + ':run', {});
-      return { queryId: String(q.queryId), reportId: String((rep.key && rep.key.reportId) || '') };
-    },
-    poll: job => {
-      const rep = fetchJson_(DV360_API + 'queries/' + job.queryId + '/reports/' + job.reportId, { headers: auth() });
-      const st = rep.metadata && rep.metadata.status && rep.metadata.status.state;
-      if (st === 'DONE') job.url = rep.metadata.googleCloudStoragePath;
-      return st === 'DONE' ? 'DONE' : st === 'FAILED' ? 'FAILED' : 'RUNNING';
-    },
-    // ссылка на файл в Cloud Storage уже подписана — токен туда не отправляем
-    fetch: job => {
-      if (!/^https:\/\/storage\.googleapis\.com\//.test(job.url || '')) throw new Error('DV360: неожиданная ссылка на файл отчёта');
-      return fetchText_(job.url, {});
-    },
-    cleanup: job => googleDelete_(DV360_API + 'queries/' + job.queryId)   // не копим временные запросы в DV360
-  }, query);
+  let text;
+  if (rel) {
+    const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
+    const today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+    const def = JSON.stringify([params, rel]);
+    text = scheduledReport_({
+      name: 'DV360',
+      create: () => {
+        const q = post(DV360_API + 'queries', {
+          metadata: { title: 'gs_daily_' + hash_(def), dataRange: { range: rel }, format: 'CSV' },
+          params: params,
+          schedule: { frequency: 'DAILY', startDate: dateObj_(today), endDate: dateObj_(addDays_(today, 365)), nextRunTimezoneCode: tz }
+        });
+        if (!q.queryId) throw new Error('DV360: площадка не вернула queryId');
+        post(DV360_API + 'queries/' + q.queryId + ':run', {});
+        return { queryId: String(q.queryId) };
+      },
+      run: st => post(DV360_API + 'queries/' + st.queryId + ':run', {}),
+      latest: st => {
+        const rep = (fetchJson_(DV360_API + 'queries/' + st.queryId + '/reports?orderBy=' + encodeURIComponent('key.reportId desc') + '&pageSize=1', { headers: auth() }).reports || [])[0];
+        if (!rep) return { state: 'NONE' };
+        const m = rep.metadata || {};
+        return { state: stateOf(rep), fresh: dateStr_(m.reportDataStartDate) === c.from && dateStr_(m.reportDataEndDate) === c.to, url: m.googleCloudStoragePath };
+      },
+      fetch: (st, last) => download(last.url),
+      remove: st => googleDelete_(DV360_API + 'queries/' + st.queryId)
+    }, JSON.stringify(['DV360', c.account, c.sheet, c.level]), def);
+  } else {
+    const query = {
+      metadata: {
+        title: 'gs_' + hash_(JSON.stringify([filters, dims, metrics, c.from, c.to])),
+        dataRange: { range: 'CUSTOM_DATES', customStartDate: dateObj_(c.from), customEndDate: dateObj_(c.to) },
+        format: 'CSV'
+      },
+      params: params,
+      schedule: { frequency: 'ONE_TIME' }
+    };
+    text = asyncReport_({
+      name: 'DV360',
+      create: () => {
+        const q = post(DV360_API + 'queries', query);
+        if (!q.queryId) throw new Error('DV360: площадка не вернула queryId');
+        const rep = post(DV360_API + 'queries/' + q.queryId + ':run', {});
+        return { queryId: String(q.queryId), reportId: String((rep.key && rep.key.reportId) || '') };
+      },
+      poll: job => {
+        const rep = fetchJson_(DV360_API + 'queries/' + job.queryId + '/reports/' + job.reportId, { headers: auth() });
+        if (stateOf(rep) === 'DONE') job.url = rep.metadata.googleCloudStoragePath;
+        return stateOf(rep);
+      },
+      fetch: job => download(job.url),
+      cleanup: job => googleDelete_(DV360_API + 'queries/' + job.queryId)   // не копим временные запросы в DV360
+    }, query);
+  }
 
   const all = Utilities.parseCsv(text);
   if (!all.length) return { headers: ['date'], rows: [] };
   return reportRows_(all[0], all.slice(1));
+}
+
+function addDays_(ymd, n) {
+  return new Date(Date.parse(ymd + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10);
 }
 
 // ===================== CAMPAIGN MANAGER 360 (API v5) =====================
@@ -1279,38 +1394,75 @@ const CM360_API = 'https://dfareporting.googleapis.com/dfareporting/v5/';
 function cm360_(c) {
   const auth = () => ({ Authorization: 'Bearer ' + ScriptApp.getOAuthToken() });
   const post = (url, body) => fetchJson_(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body || {}), headers: auth() });
+  const props = PropertiesService.getScriptProperties();
   let profileId = c.account.replace(/\s+/g, '');
   if (profileId && !/^\d+$/.test(profileId)) throw new Error('CM360: profile id — только цифры');
-  if (!profileId) {
-    const items = fetchJson_(CM360_API + 'userprofiles', { headers: auth() }).items || [];
-    if (!items.length) throw new Error('CM360: у этого аккаунта Google нет профилей Campaign Manager 360');
-    profileId = String(items[0].profileId);
+  if (!profileId) {   // профиль по умолчанию запоминаем, чтобы не запрашивать список при каждом прогоне
+    profileId = props.getProperty('CM360_PROFILE') || '';
+    if (!profileId) {
+      const items = fetchJson_(CM360_API + 'userprofiles', { headers: auth() }).items || [];
+      if (!items.length) throw new Error('CM360: у этого аккаунта Google нет профилей Campaign Manager 360');
+      profileId = String(items[0].profileId);
+      props.setProperty('CM360_PROFILE', profileId);
+    }
   }
   const dims = c.dims.length ? c.dims : ['date', 'campaign'];
   const metrics = c.metrics.length ? c.metrics : ['impressions', 'clicks', 'mediaCost'];
-  const report = {
-    name: 'gs_' + hash_(JSON.stringify([profileId, dims, metrics, c.from, c.to])),
-    type: c.level || 'STANDARD',
-    format: 'CSV',
-    criteria: { dateRange: { startDate: c.from, endDate: c.to }, dimensions: dims.map(n => ({ name: n })), metricNames: metrics }
-  };
+  const rel = scheduleRange_(c, 'CM360');
   const base = CM360_API + 'userprofiles/' + profileId + '/reports';
+  // synchronous=true: небольшой отчёт площадка отдаёт сразу, большой — продолжает формировать как обычно
+  const run = reportId => post(base + '/' + reportId + '/run?synchronous=true', {});
+  const download = (reportId, fileId) => fetchText_(CM360_API + 'reports/' + reportId + '/files/' + fileId + '?alt=media', { headers: auth() });
+  const stateOf = f => f.status === 'REPORT_AVAILABLE' ? 'DONE' : f.status === 'PROCESSING' || f.status === 'QUEUED' ? 'RUNNING' : 'FAILED';
+  const criteria = dr => ({ dateRange: dr, dimensions: dims.map(n => ({ name: n })), metricNames: metrics });
 
-  const text = asyncReport_({
-    name: 'CM360',
-    create: () => {
-      const rep = post(base, report);
-      if (!rep.id) throw new Error('CM360: площадка не вернула id отчёта');
-      const file = post(base + '/' + rep.id + '/run', {});
-      return { profileId: profileId, reportId: String(rep.id), fileId: String(file.id || '') };
-    },
-    poll: job => {
-      const f = fetchJson_(CM360_API + 'reports/' + job.reportId + '/files/' + job.fileId, { headers: auth() });
-      return f.status === 'REPORT_AVAILABLE' ? 'DONE' : f.status === 'PROCESSING' || f.status === 'QUEUED' ? 'RUNNING' : 'FAILED';
-    },
-    fetch: job => fetchText_(CM360_API + 'reports/' + job.reportId + '/files/' + job.fileId + '?alt=media', { headers: auth() }),
-    cleanup: job => googleDelete_(CM360_API + 'userprofiles/' + job.profileId + '/reports/' + job.reportId)
-  }, report);
+  let text;
+  if (rel) {
+    const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
+    const today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+    const def = JSON.stringify([profileId, c.level || 'STANDARD', dims, metrics, rel]);
+    text = scheduledReport_({
+      name: 'CM360',
+      create: () => {
+        const rep = post(base, {
+          name: 'gs_daily_' + hash_(def), type: c.level || 'STANDARD', format: 'CSV',
+          criteria: criteria({ relativeDateRange: rel }),
+          schedule: { active: true, repeats: 'DAILY', every: 1, startDate: today, expirationDate: addDays_(today, 365), timezone: tz }
+        });
+        if (!rep.id) throw new Error('CM360: площадка не вернула id отчёта');
+        run(rep.id);
+        return { profileId: profileId, reportId: String(rep.id) };
+      },
+      run: st => run(st.reportId),
+      latest: st => {
+        const f = (fetchJson_(base + '/' + st.reportId + '/files?sortField=LAST_MODIFIED_TIME&sortOrder=DESCENDING&maxResults=1', { headers: auth() }).items || [])[0];
+        if (!f) return { state: 'NONE' };
+        const dr = f.dateRange || {};
+        return { state: stateOf(f), fresh: dr.startDate === c.from && dr.endDate === c.to, fileId: String(f.id) };
+      },
+      fetch: (st, last) => download(st.reportId, last.fileId),
+      remove: st => googleDelete_(CM360_API + 'userprofiles/' + st.profileId + '/reports/' + st.reportId)
+    }, JSON.stringify(['CM360', c.account, c.sheet, c.level]), def);
+  } else {
+    const report = {
+      name: 'gs_' + hash_(JSON.stringify([profileId, dims, metrics, c.from, c.to])),
+      type: c.level || 'STANDARD',
+      format: 'CSV',
+      criteria: criteria({ startDate: c.from, endDate: c.to })
+    };
+    text = asyncReport_({
+      name: 'CM360',
+      create: () => {
+        const rep = post(base, report);
+        if (!rep.id) throw new Error('CM360: площадка не вернула id отчёта');
+        const file = run(rep.id);
+        return { profileId: profileId, reportId: String(rep.id), fileId: String(file.id || '') };
+      },
+      poll: job => stateOf(fetchJson_(CM360_API + 'reports/' + job.reportId + '/files/' + job.fileId, { headers: auth() })),
+      fetch: job => download(job.reportId, job.fileId),
+      cleanup: job => googleDelete_(CM360_API + 'userprofiles/' + job.profileId + '/reports/' + job.reportId)
+    }, report);
+  }
 
   // CSV CM360: сначала сведения об отчёте, затем строка «Report Fields», заголовки, данные и «Grand Total»
   const all = Utilities.parseCsv(text);

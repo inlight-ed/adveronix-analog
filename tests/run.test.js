@@ -993,6 +993,14 @@ function fakeClock(env) {
   env.Utilities.sleep = (ms) => env.run(`__advance(${ms})`);
 }
 
+/** Вызывать коннектор, пока площадка отвечает «ещё формируется» (как это делают перепроверки прогона). */
+function untilReady(env, expr, max = 20) {
+  for (let i = 0; i < max; i++) {
+    try { return env.run(expr); } catch (e) { if (!/ASYNC_PENDING/.test(String(e && e.message))) throw e; }
+  }
+  throw new Error('отчёт так и не готов');
+}
+
 const DV_CSV = 'Date,Advertiser,Advertiser ID,Insertion Order,Impressions,Clicks,Media Cost (Advertiser Currency)\n' +
   '2026/10/01,Brand,123456,IO-1,1000,10,5.5\n2026/10/02,Brand,123456,"IO, 2",2000,20,7\n,,,,3000,30,12.5\n\n' +
   'Report Time:,2026/10/03 10:00\nDate Range:,2026/10/01 to 2026/10/02\n';
@@ -1012,7 +1020,8 @@ function dvRoutes(env, readyAfter) {
 test('DV360: groupBys/filters, свои даты, run → reportId, файл из Cloud Storage без токена, запрос удаляется', () => {
   const env = makeEnv(); env.load('Code.gs'); fakeClock(env);
   const st = dvRoutes(env, 2);
-  const t = env.run(`dv360_({account:'123456, 654321', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
+  const t = untilReady(env, `dv360_({account:'123456, 654321', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
+  assert.strictEqual(st.created, 1);                                         // повторные проверки не создают новый запрос
   const b = st.body;
   assert.deepStrictEqual(b.params.groupBys, ['FILTER_DATE', 'FILTER_ADVERTISER', 'FILTER_INSERTION_ORDER']);
   assert.deepStrictEqual(b.params.filters, [{ type: 'FILTER_ADVERTISER', value: '123456' }, { type: 'FILTER_ADVERTISER', value: '654321' }]);
@@ -1088,10 +1097,12 @@ test('CM360: профиль по умолчанию, отчёт v5, ожидан
   env.routes.push({ match: (u, o) => o.method === 'delete', reply: () => { del++; return { body: '' }; } });
   env.routes.push({ match: (u) => u === API + 'userprofiles', reply: { body: { items: [{ profileId: '42' }, { profileId: '43' }] } } });
   env.routes.push({ match: (u) => u === API + 'userprofiles/42/reports', reply: (u, o) => { body = JSON.parse(o.payload); return { body: { id: '9' } }; } });
-  env.routes.push({ match: (u) => u === API + 'userprofiles/42/reports/9/run', reply: { body: { id: '5', status: 'PROCESSING' } } });
+  env.routes.push({ match: (u) => u === API + 'userprofiles/42/reports/9/run?synchronous=true', reply: { body: { id: '5', status: 'PROCESSING' } } });
   env.routes.push({ match: (u) => u === API + 'reports/9/files/5', reply: () => ({ body: { status: ++polls < 3 ? 'PROCESSING' : 'REPORT_AVAILABLE' } }) });
   env.routes.push({ match: (u) => u === API + 'reports/9/files/5?alt=media', reply: { body: CM_CSV } });
-  const t = env.run(`cm360_({account:'', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
+  const t = untilReady(env, `cm360_({account:'', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
+  assert.strictEqual(env.props.script.CM360_PROFILE, '42');                 // профиль запомнен
+  assert.strictEqual(env.fetchLog.filter((f) => f.url === API + 'userprofiles').length, 1);
   assert.deepStrictEqual(body.criteria, { dateRange: { startDate: '2026-10-01', endDate: '2026-10-02' }, dimensions: [{ name: 'date' }, { name: 'campaign' }], metricNames: ['impressions', 'clicks', 'mediaCost'] });
   assert.strictEqual(body.format, 'CSV'); assert.strictEqual(body.type, 'STANDARD');
   assert.strictEqual(polls, 3); assert.strictEqual(del, 1);
@@ -1107,6 +1118,122 @@ test('Манифест v2.7: права DV360/CM360 и адрес Cloud Storage 
   const m = JSON.parse(fs.readFileSync(path.join(ROOT, 'appsscript.json'), 'utf8'));
   ['https://www.googleapis.com/auth/doubleclickbidmanager', 'https://www.googleapis.com/auth/dfareporting'].forEach((x) => assert.ok(m.oauthScopes.includes(x), x));
   ['https://doubleclickbidmanager.googleapis.com/', 'https://dfareporting.googleapis.com/', 'https://storage.googleapis.com/'].forEach((x) => assert.ok(m.urlFetchWhitelist.includes(x), x));
+});
+
+// ---------- v2.8 ----------
+test('Параллельно: все отчёты заказываются в первом проходе, готовые забираются в том же запуске без триггера', () => {
+  const { env, cfg } = ga4Env(); fakeClock(env);
+  setGa4(env, 1);
+  const st = dvRoutes(env, 3);                                               // готов на 3-й проверке
+  cfg.data[1] = [true, 'DV360', '111', 'DV1', 'LAST_3_DAYS', '', '', '', '', '', '', ''];
+  cfg.data[2] = [true, 'DV360', '222', 'DV2', 'LAST_3_DAYS', '', '', '', '', '', '', ''];
+  cfg.data[3] = [true, 'GA4', '1', 'GA4', 'LAST_3_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', ''];
+  env.run('refreshAll()');
+  const urls = env.fetchLog.map((f) => f.url);
+  const created = urls.map((u, i) => (u.endsWith('/v2/queries') ? i : -1)).filter((i) => i >= 0);
+  const firstDownload = urls.findIndex((u) => u.startsWith('https://storage.googleapis.com/'));
+  assert.strictEqual(created.length, 2);
+  assert.ok(created[1] < firstDownload);                                    // второй отчёт заказан до того, как готов первый
+  assert.ok(/^✅ OK/.test(cfg.data[1][9]) && /^✅ OK/.test(cfg.data[2][9]) && /^✅ OK/.test(cfg.data[3][9]), cfg.data.map((r) => r[9]).join(' | '));
+  assert.strictEqual(env.triggers.length, 0);                               // всё забрано в этом же запуске
+  assert.ok(!('PENDING_ROWS' in env.props.script));
+});
+
+test('CM360: synchronous=true — небольшой отчёт готов сразу, без ожидания', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const API = 'https://dfareporting.googleapis.com/dfareporting/v5/';
+  env.routes.push({ match: (u, o) => o.method === 'delete', reply: { body: '' } });
+  env.routes.push({ match: (u) => u === API + 'userprofiles/42/reports', reply: { body: { id: '9' } } });
+  env.routes.push({ match: (u) => u === API + 'userprofiles/42/reports/9/run?synchronous=true', reply: { body: { id: '5', status: 'REPORT_AVAILABLE' } } });
+  env.routes.push({ match: (u) => u === API + 'reports/9/files/5', reply: { body: { status: 'REPORT_AVAILABLE' } } });
+  env.routes.push({ match: (u) => u === API + 'reports/9/files/5?alt=media', reply: { body: CM_CSV } });
+  const t = env.run(`cm360_({account:'42', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
+  assert.strictEqual(t.rows.length, 2);
+  assert.ok(!env.fetchLog.some((f) => f.url === API + 'userprofiles'));     // profile id указан — список не нужен
+});
+
+test('Ручное обновление строки DV360 ждёт отчёт в том же запуске', () => {
+  const { env, cfg } = ga4Env(); fakeClock(env);
+  dvRoutes(env, 4);
+  cfg.data[1] = [true, 'DV360', '111', 'DV', 'LAST_3_DAYS', '', '', '', '', '', '', ''];
+  env.SpreadsheetApp.getActiveSheet = () => ({ getName: () => 'Отчёты', getActiveCell: () => ({ getRow: () => 2 }) });
+  env.run('refreshSelected()');
+  assert.ok(/^✅ OK/.test(cfg.data[1][9]), cfg.data[1][9]);
+});
+
+function dvSchedRoutes(env) {
+  const st = { created: 0, runs: 0, deleted: 0, reports: [] };
+  env.routes.push({ match: (u, o) => o.method === 'delete', reply: () => { st.deleted++; return { body: '' }; } });
+  env.routes.push({ match: (u) => u.endsWith('/v2/queries'), reply: (u, o) => { st.created++; st.body = JSON.parse(o.payload); return { body: { queryId: String(500 + st.created) } }; } });
+  env.routes.push({ match: (u) => /\/v2\/queries\/\d+:run$/.test(u), reply: () => { st.runs++; return { body: { key: { reportId: '1' } } }; } });
+  env.routes.push({ match: (u) => /\/v2\/queries\/\d+\/reports\?/.test(u), reply: (u) => { st.listUrl = u; return { body: st.reports.length ? { reports: [st.reports[st.reports.length - 1]] } : {} }; } });
+  env.routes.push({ match: (u) => u.startsWith('https://storage.googleapis.com/'), reply: { body: DV_CSV } });
+  return st;
+}
+const dvRep = (state, from, to) => {
+  const d = (s) => { const p = s.split('-').map(Number); return { year: p[0], month: p[1], day: p[2] }; };
+  return { metadata: { status: { state }, reportDataStartDate: d(from), reportDataEndDate: d(to), googleCloudStoragePath: 'https://storage.googleapis.com/daily.csv' } };
+};
+
+test('DV360 schedule=daily: отчёт с расписанием создаётся один раз, готовый файл забирается сразу, запрос не удаляется', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const st = dvSchedRoutes(env);
+  const c = (period, dims) => `dv360_(Object.assign(parseRow_(['', 'DV360', '123', 'DV', '${period}', '', '${dims}', '', 'schedule=daily']), {connector:null}))`;
+  const p = env.run(`resolvePeriod_('LAST_7_DAYS')`);
+  assert.throws(() => env.run(c('LAST_7_DAYS', '')), /ASYNC_PENDING/);      // первый раз: создан и запущен, файла ещё нет
+  assert.strictEqual(st.created, 1); assert.strictEqual(st.runs, 1);
+  assert.deepStrictEqual(st.body.metadata.dataRange, { range: 'LAST_7_DAYS' });
+  assert.strictEqual(st.body.schedule.frequency, 'DAILY');
+  assert.strictEqual(st.body.schedule.nextRunTimezoneCode, 'UTC');
+  assert.ok(st.body.schedule.startDate && st.body.schedule.endDate);
+  assert.ok(decodeURIComponent(st.listUrl).includes('orderBy=key.reportId desc') && st.listUrl.includes('pageSize=1'));
+  st.reports.push(dvRep('DONE', p.from, p.to));                             // площадка сформировала отчёт
+  const t = env.run(c('LAST_7_DAYS', ''));
+  assert.strictEqual(t.rows.length, 2);
+  assert.strictEqual(st.deleted, 0);                                         // отчёт по расписанию остаётся на площадке
+  // на следующий день: последний файл за старый период → один запуск и ожидание, без нового запроса
+  st.reports[0] = dvRep('DONE', '2020-01-01', '2020-01-07');
+  assert.throws(() => env.run(c('LAST_7_DAYS', '')), /ASYNC_PENDING/);
+  assert.throws(() => env.run(c('LAST_7_DAYS', '')), /ASYNC_PENDING/);
+  assert.strictEqual(st.created, 1); assert.strictEqual(st.runs, 2);        // запущен один раз, не на каждой проверке
+  st.reports.push(dvRep('DONE', p.from, p.to));
+  assert.strictEqual(env.run(c('LAST_7_DAYS', '')).rows.length, 2);
+  // поменяли разбивки → старый запрос удалён, создан новый (у нового запроса отчётов ещё нет)
+  st.reports = [];
+  assert.throws(() => env.run(c('LAST_7_DAYS', 'FILTER_DATE,FILTER_LINE_ITEM')), /ASYNC_PENDING/);
+  assert.strictEqual(st.deleted, 1); assert.strictEqual(st.created, 2);
+  assert.throws(() => env.run(c('2026-01-01:2026-01-31', '')), /для schedule=daily период должен быть одним из/);
+  assert.deepStrictEqual(env.run(`scheduleRange_({extra:{schedule:'daily'}, period:'YESTERDAY'}, 'DV360')`), 'PREVIOUS_DAY');
+  // отчёт площадки «завис» в RUNNING — через 90 минут ожидания понятная ошибка, а не вечное «⏳»
+  st.reports = [{ metadata: { status: { state: 'RUNNING' } } }];
+  const key = Object.keys(env.props.script).find((k) => k.startsWith('SCHED_DV360_'));
+  const sched = JSON.parse(env.props.script[key]); sched.runAt = 0; sched.waitAt = Date.now() - 91 * 60 * 1000; env.props.script[key] = json(sched);
+  const runsBefore = st.runs;
+  assert.throws(() => env.run(c('LAST_7_DAYS', 'FILTER_DATE,FILTER_LINE_ITEM')), /не сформировался за 90 мин/);
+  assert.strictEqual(st.runs, runsBefore);                                   // пока площадка формирует — сами не запускаем
+});
+
+test('CM360 schedule=daily: расписание DAILY, относительный период, последний файл по дате изменения', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const API = 'https://dfareporting.googleapis.com/dfareporting/v5/';
+  const p = env.run(`resolvePeriod_('YESTERDAY')`);
+  let body, files = [], runs = 0;
+  env.routes.push({ match: (u) => u === API + 'userprofiles/42/reports', reply: (u, o) => { body = JSON.parse(o.payload); return { body: { id: '9' } }; } });
+  env.routes.push({ match: (u) => u === API + 'userprofiles/42/reports/9/run?synchronous=true', reply: () => { runs++; return { body: { id: String(runs), status: 'PROCESSING' } }; } });
+  env.routes.push({ match: (u) => u.startsWith(API + 'userprofiles/42/reports/9/files?'), reply: (u) => {
+    assert.ok(u.includes('sortField=LAST_MODIFIED_TIME') && u.includes('sortOrder=DESCENDING') && u.includes('maxResults=1'));
+    return { body: { items: files.slice(-1) } };
+  } });
+  env.routes.push({ match: (u) => u === API + 'reports/9/files/7?alt=media', reply: { body: CM_CSV } });
+  const call = `cm360_(Object.assign(parseRow_(['', 'CM360', '42', 'CM', 'YESTERDAY', '', '', '', 'schedule=daily']), {connector:null}))`;
+  assert.throws(() => env.run(call), /ASYNC_PENDING/);
+  assert.deepStrictEqual(body.criteria.dateRange, { relativeDateRange: 'YESTERDAY' });
+  assert.strictEqual(body.schedule.active, true); assert.strictEqual(body.schedule.repeats, 'DAILY'); assert.strictEqual(body.schedule.every, 1);
+  assert.ok(body.schedule.startDate && body.schedule.expirationDate && body.schedule.timezone);
+  assert.strictEqual(runs, 1);
+  files.push({ id: '7', status: 'REPORT_AVAILABLE', dateRange: { startDate: p.from, endDate: p.to } });
+  assert.strictEqual(env.run(call).rows.length, 2);
+  assert.strictEqual(runs, 1);
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));
