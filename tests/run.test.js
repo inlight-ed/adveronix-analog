@@ -52,6 +52,8 @@ class Sheet {
             // иначе 'YYYY-MM-DD' → Date, ведущий апостроф → скрытый маркер текста
             if (!textCol && typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) v = new Date(v + 'T00:00:00Z');
             else if (!textCol && typeof v === 'string' && v[0] === "'") v = v.slice(1);
+            // как Sheets: длинная строка из цифр вне текстовой колонки становится числом и теряет точность (7E+18)
+            else if (!textCol && typeof v === 'string' && /^\d{16,}$/.test(v)) v = Number(v);
             t[c - 1 + j] = v;
           });
         });
@@ -851,6 +853,33 @@ test('Airtable: offset, fields[], date_field не уходит в API, «007» �
   env.routes[0].reply = () => ({ body: { records: records[0] } });
   env.run(`writeTable_('A', airtable_(${cfgRow}), {from:'2026-10-01',to:'2026-10-02'}, {mode:''})`);
   assert.strictEqual(sh.getLastRow(), 2);
+});
+
+test('Airtable: ИИ-поле {state, value} — в ячейку идёт текст value; без токена — подсказка без OAuth (v2.22)', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  assert.throws(() => env.run(`airtable_({account:'appBASE', from:'2026-10-01', to:'2026-10-02', level:'T', dims:[], metrics:[], extra:{}})`),
+    (e) => /Не задан Airtable/.test(e.message) && !/OAuth/.test(e.message));
+  assert.throws(() => env.run(`metaAds_({account:'1', from:'2026-10-01', to:'2026-10-01', metrics:[], dims:[], level:'', extra:{}})`),
+    /«Вход через OAuth» или «Ввести токены доступа»/);                     // у Meta OAuth есть — подсказка остаётся
+  env.props.script.AIRTABLE_TOKEN = 'AT';
+  env.routes.push({ match: (u) => u.includes('api.airtable.com'), reply: { body: { records: [
+    { id: 'rec1', createdTime: '2026-10-01T00:00:00Z', fields: { Name: 'A', Summary: { state: 'generated', value: 'Кратко', isStale: false }, Tags: ['x'] } },
+    { id: 'rec2', createdTime: '2026-10-01T00:00:00Z', fields: { Name: 'B', Summary: { state: 'error', errorType: 'emptyDependency', value: null, isStale: false } } }] } } });
+  const t = env.run(`airtable_({account:'appBASE', from:'2026-10-01', to:'2026-10-02', level:'T', dims:[], metrics:[], extra:{}})`);
+  const col = (r, h) => t.rows[r][t.headers.indexOf(h)];
+  assert.strictEqual(col(0, 'Summary'), 'Кратко');
+  assert.strictEqual(col(1, 'Summary'), '');
+  assert.strictEqual(col(0, 'Tags'), '["x"]');                               // обычные массивы — как раньше, JSON
+});
+
+test('Лист «Отчёты»: колонка ID — текст, пример TikTok с 19 цифрами не превращается в число (v2.22)', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  delete env.sheets['Отчёты'];
+  env.run('setupConfigSheet()');
+  const sh = env.sheets['Отчёты'];
+  assert.strictEqual(sh.fmt[3], '@');                                        // колонка C (ID) — текстовый формат
+  const tiktok = sh.data.find((r) => r && r[1] === 'TIKTOK');
+  assert.strictEqual(tiktok[2], '7000000000000000000');
 });
 
 test('Typeform: ответы по ref, since/until, пагинация before, текстовые ответы не становятся числами', () => {
