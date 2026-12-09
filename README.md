@@ -19,6 +19,8 @@
 | Typeform | Personal Access Token | `Code.gs` в таблице |
 | Search Ads 360 | ваш Google-аккаунт | `Code.gs` в таблице |
 | BigQuery | ваш Google-аккаунт (SQL-запрос) | `Code.gs` в таблице |
+| Display & Video 360 | ваш Google-аккаунт | `Code.gs` в таблице |
+| Campaign Manager 360 | ваш Google-аккаунт | `Code.gs` в таблице |
 | MySQL, PostgreSQL, SQL Server, Oracle | JDBC: строка подключения, логин, пароль (SQL-запрос) | `Code.gs` в таблице |
 | Google Ads | встроенные «Скрипты Google Ads», без Developer Token | `GoogleAds.js` в кабинете Google Ads |
 
@@ -95,7 +97,7 @@ https://script.google.com/macros/d/<ID_СКРИПТА>/usercallback
 | Колонка | Что писать |
 |---|---|
 | Вкл | Галочка: строка участвует в обновлении |
-| Источник | `META`, `TIKTOK`, `GA4`, `GSC`, `YANDEX_DIRECT`, `YANDEX_METRIKA`, `APPSFLYER`, `ADJUST`, `CALLRAIL`, `AIRTABLE`, `TYPEFORM`, `SA360`, `BIGQUERY`, `JDBC` |
+| Источник | `META`, `TIKTOK`, `GA4`, `GSC`, `YANDEX_DIRECT`, `YANDEX_METRIKA`, `APPSFLYER`, `ADJUST`, `CALLRAIL`, `AIRTABLE`, `TYPEFORM`, `SA360`, `BIGQUERY`, `JDBC`, `DV360`, `CM360` |
 | ID аккаунта / ресурса | Meta: `act_123…`; TikTok: `advertiser_id`; GA4: ID ресурса; GSC: `sc-domain:site.kz` или `https://site.kz/`; Директ: логин клиента (только для агентских аккаунтов, иначе пусто); Метрика: номер счётчика |
 | Лист для данных | Куда писать. Пусто — по названию источника |
 | Период | `YESTERDAY`, `TODAY`, `LAST_7_DAYS`, `LAST_N_DAYS`, `THIS_MONTH`, `LAST_MONTH`, `THIS_YEAR`, диапазон `2026-01-01:2026-01-31` или `2026-01-01:` (по вчера) |
@@ -146,6 +148,19 @@ https://script.google.com/macros/d/<ID_СКРИПТА>/usercallback
 - **JDBC:** база должна принимать подключения с адресов Google (диапазоны Apps Script опубликованы в документации Google). Cloud SQL — по публичному IP как обычный MySQL / PostgreSQL; строки `jdbc:google:…` не поддерживаются. **Заведите пользователя базы только на чтение**: пароль хранится в свойствах скрипта и виден редакторам таблицы, а SQL в ячейке может поменять любой редактор.
 - Текстовые значения из BigQuery и баз пишутся как текст («007» не станет числом); целые длиннее 15 цифр — тоже текстом, чтобы не потерять точность.
 
+### Display & Video 360, Campaign Manager 360
+
+Эти площадки формируют отчёт не сразу — от нескольких минут до часа. Скрипт запрашивает отчёт, ждёт до минуты, а если отчёт ещё не готов, ставит строке статус **«⏳ Площадка формирует отчёт»** и идёт дальше по остальным строкам. Через пару минут он сам перепроверит только такие строки — и так до 90 минут. Ожидание не считается неудачной попыткой. После скачивания временный отчёт на площадке удаляется.
+
+| Источник | ID аккаунта / ресурса | Уровень / тип отчёта | Разбивки | Метрики |
+|---|---|---|---|---|
+| `DV360` | advertiser id (несколько — через запятую); для партнёра — `filters=[{"type":"FILTER_PARTNER","value":"123"}]` в «Доп. параметрах» | `STANDARD` (по умолчанию), `YOUTUBE`, `REACH`… | `FILTER_DATE`, `FILTER_ADVERTISER`, `FILTER_INSERTION_ORDER`, `FILTER_LINE_ITEM`… | `METRIC_IMPRESSIONS`, `METRIC_CLICKS`, `METRIC_MEDIA_COST_ADVERTISER`… |
+| `CM360` | profile id; пусто — первый профиль вашего аккаунта Google | `STANDARD` (по умолчанию) | `date`, `campaign`, `site`, `placement`… | `impressions`, `clicks`, `mediaCost`… |
+
+- Колонки получают имена из отчёта в виде `snake_case`: «Media Cost (Advertiser Currency)» → `media_cost_advertiser_currency`. Дата — колонка `date`, история накапливается. Строки итогов отбрасываются.
+- Нужен свой проект Google Cloud с включёнными **Display & Video 360 Bid Manager API** и/или **Campaign Manager 360 API** (см. «Решение проблем»).
+- Разбивки и метрики должны подходить к типу отчёта, иначе площадка вернёт ошибку формирования — строка покажет ❌ с подсказкой.
+
 ## Как пишутся данные
 
 - **История накапливается.** Если в отчёте есть колонка даты (`date`, `Date`, `date_start`, `stat_time_day`, `segments.date`), каждый прогон заменяет только строки за свой период, остальное остаётся. Строки сортируются по дате.
@@ -160,10 +175,11 @@ https://script.google.com/macros/d/<ID_СКРИПТА>/usercallback
 
 | Ошибка | Что делать |
 |---|---|
-| GSC, GA4, SA360 или BigQuery: «… API has not been used in project … or it is disabled» | Скрипт работает в служебном проекте Google Cloud, где API выключены. Создайте свой проект в console.cloud.google.com, включите нужные API — **Google Search Console API**, **Google Analytics Data API**, **Search Ads 360 Reporting API**, **BigQuery API**, настройте экран согласия OAuth (для Google Workspace — тип Internal; для обычного аккаунта — External и опубликуйте приложение). Затем Apps Script → **Настройки проекта → Проект Google Cloud → Изменить проект** → номер проекта. |
+| GSC, GA4, SA360 или BigQuery: «… API has not been used in project … or it is disabled» | Скрипт работает в служебном проекте Google Cloud, где API выключены. Создайте свой проект в console.cloud.google.com, включите нужные API — **Google Search Console API**, **Google Analytics Data API**, **Search Ads 360 Reporting API**, **BigQuery API**, **Display & Video 360 Bid Manager API**, **Campaign Manager 360 API**, настройте экран согласия OAuth (для Google Workspace — тип Internal; для обычного аккаунта — External и опубликуйте приложение). Затем Apps Script → **Настройки проекта → Проект Google Cloud → Изменить проект** → номер проекта. |
 | GA4: «AnalyticsData is not defined» / «Не подключён сервис AnalyticsData» | Манифест не заменён. Замените `appsscript.json` или добавьте вручную: редактор скриптов → **Сервисы (+)** → Google Analytics Data API. |
 | JDBC: «Failed to establish a database connection» | База не принимает подключения с адресов Google или неверны хост, порт, логин. Разрешите адреса Apps Script в firewall базы; для Cloud SQL — Authorized networks. |
-| После обновления до v2.6 Google снова просит разрешения | Добавлены права на чтение Search Ads 360 и BigQuery. Подтвердите — это один раз для каждого пользователя. |
+| После обновления Google снова просит разрешения | В v2.6 добавлены права Search Ads 360 и BigQuery, в v2.7 — Display & Video 360 и Campaign Manager 360. Подтвердите — это один раз для каждого пользователя. |
+| Строка долго в статусе «⏳» | Площадка ещё формирует отчёт; скрипт перепроверяет его сам до 90 минут. Если так и не готов — сузьте период или уберите разбивки. |
 | Директ: ошибка 58 | Не одобрена заявка на доступ к API — см. «Яндекс Директ: заявка на доступ к API». |
 | Директ: ошибка 53 | Неверный или истёкший токен. Войдите через OAuth заново или введите новый токен. |
 | Meta: «слишком большой запрос» | Сократите период, уберите разбивки или часть полей; для итогов без разбивки по дням — `time_increment=all_days` в «Доп. параметрах». |

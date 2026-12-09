@@ -659,6 +659,7 @@ test('UTM Метрики и источники GA4 остаются тексто
   ['UTMCampaign', 'UTMSource', 'UTMMedium', 'UTMTerm', 'UTMContent', 'sessionSource', 'sessionCampaignName'].forEach((h) =>
     assert.strictEqual(env.run(`normalize_('${h}', '2024')`), '2024', h));
   assert.strictEqual(env.run(`normalize_('visits', '2024')`), 2024);
+  assert.strictEqual(env.run(`normalize_('media_cost_advertiser_currency', '5.5')`), 5.5);   // метрика «… (Advertiser Currency)» — число
   env.run(`writeTable_('U', {headers:['date','UTMCampaign','visits'], rows:[['2026-10-01','2024',3]]}, {from:'2026-10-01',to:'2026-10-01'}, {mode:''})`);
   assert.strictEqual(env.sheets.U.data[1][1], '2024');
 });
@@ -983,6 +984,129 @@ test('Манифест: сервис BigQuery и права SA360/BigQuery то�
   assert.ok(m.oauthScopes.includes('https://www.googleapis.com/auth/bigquery.readonly'));
   assert.ok(m.oauthScopes.includes('https://www.googleapis.com/auth/doubleclicksearch'));
   assert.ok(!m.oauthScopes.includes('https://www.googleapis.com/auth/bigquery'));
+});
+
+// ---------- v2.7 ----------
+/** Подставные часы: Utilities.sleep продвигает Date.now внутри скрипта, без реального ожидания. */
+function fakeClock(env) {
+  env.run(`(function () { const real = Date.now; let off = 0; Date.now = () => real() + off; globalThis.__advance = (ms) => { off += ms; }; })()`);
+  env.Utilities.sleep = (ms) => env.run(`__advance(${ms})`);
+}
+
+const DV_CSV = 'Date,Advertiser,Advertiser ID,Insertion Order,Impressions,Clicks,Media Cost (Advertiser Currency)\n' +
+  '2026/10/01,Brand,123456,IO-1,1000,10,5.5\n2026/10/02,Brand,123456,"IO, 2",2000,20,7\n,,,,3000,30,12.5\n\n' +
+  'Report Time:,2026/10/03 10:00\nDate Range:,2026/10/01 to 2026/10/02\n';
+
+function dvRoutes(env, readyAfter) {
+  const st = { polls: 0, created: 0, deleted: 0 };
+  env.routes.push({ match: (u, o) => o.method === 'delete' && u.includes('doubleclickbidmanager'), reply: () => { st.deleted++; return { body: '' }; } });
+  env.routes.push({ match: (u) => u.endsWith('/v2/queries'), reply: (u, o) => { st.created++; st.body = JSON.parse(o.payload); return { body: { queryId: '777' } }; } });
+  env.routes.push({ match: (u) => u.endsWith('/v2/queries/777:run'), reply: { body: { key: { queryId: '777', reportId: '888' } } } });
+  env.routes.push({ match: (u) => u.endsWith('/v2/queries/777/reports/888'), reply: () => (++st.polls >= readyAfter
+    ? { body: { metadata: { status: { state: 'DONE' }, googleCloudStoragePath: 'https://storage.googleapis.com/dv360/rep.csv?sig=1' } } }
+    : { body: { metadata: { status: { state: 'RUNNING' } } } }) });
+  env.routes.push({ match: (u) => u.startsWith('https://storage.googleapis.com/'), reply: (u, o) => { st.dlHeaders = o.headers; return { body: DV_CSV }; } });
+  return st;
+}
+
+test('DV360: groupBys/filters, свои даты, run → reportId, файл из Cloud Storage без токена, запрос удаляется', () => {
+  const env = makeEnv(); env.load('Code.gs'); fakeClock(env);
+  const st = dvRoutes(env, 2);
+  const t = env.run(`dv360_({account:'123456, 654321', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
+  const b = st.body;
+  assert.deepStrictEqual(b.params.groupBys, ['FILTER_DATE', 'FILTER_ADVERTISER', 'FILTER_INSERTION_ORDER']);
+  assert.deepStrictEqual(b.params.filters, [{ type: 'FILTER_ADVERTISER', value: '123456' }, { type: 'FILTER_ADVERTISER', value: '654321' }]);
+  assert.ok(!('groupBy' in b.params) && !('filterPairs' in b.params));
+  assert.deepStrictEqual(b.metadata.dataRange, { range: 'CUSTOM_DATES', customStartDate: { year: 2026, month: 10, day: 1 }, customEndDate: { year: 2026, month: 10, day: 2 } });
+  assert.strictEqual(b.metadata.format, 'CSV'); assert.strictEqual(b.schedule.frequency, 'ONE_TIME');
+  assert.ok(env.fetchLog.find((f) => f.url.endsWith('/v2/queries')).opts.headers.Authorization === 'Bearer GOOGLE_TOKEN');
+  assert.ok(!st.dlHeaders || !st.dlHeaders.Authorization);                  // токен не уходит в Cloud Storage
+  assert.strictEqual(st.deleted, 1);
+  assert.deepStrictEqual(JSON.parse(json(t.headers)), ['date', 'advertiser', 'advertiser_id', 'insertion_order', 'impressions', 'clicks', 'media_cost_advertiser_currency']);
+  assert.deepStrictEqual(JSON.parse(json(t.rows)), [
+    ['2026-10-01', 'Brand', '123456', 'IO-1', 1000, 10, 5.5],
+    ['2026-10-02', 'Brand', '123456', 'IO, 2', 2000, 20, 7]]);                // итоги и сведения об отчёте отброшены
+  assert.ok(!Object.keys(env.props.script).some((k) => k.startsWith('ASYNC_')));
+  assert.throws(() => env.run(`dv360_({account:'abc', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`), /только цифры/);
+});
+
+test('Ожидание отчёта: строка «⏳» не держит прогон и не тратит попытки, перепроверка через 2 мин находит готовый отчёт', () => {
+  const { env, cfg } = ga4Env(); fakeClock(env);
+  setGa4(env, 1);
+  const st = dvRoutes(env, 1e9);                                             // пока «не готов»
+  cfg.data[1] = [true, 'DV360', '123456', 'DV', 'LAST_3_DAYS', '', '', '', '', '', '', ''];
+  cfg.data[2] = [true, 'GA4', '1', 'GA4', 'LAST_3_DAYS', '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', ''];
+  env.run('refreshAll()');
+  assert.ok(/^⏳ Площадка формирует отчёт/.test(cfg.data[1][9]), cfg.data[1][9]);
+  assert.ok(/^✅ OK/.test(cfg.data[2][9]));                                   // следующая строка выполнена
+  assert.strictEqual(env.props.script.PENDING_ROWS, '[2]');
+  assert.ok(!('RESUME_ROW' in env.props.script) && !('ATT_2' in env.props.script));
+  assert.deepStrictEqual(env.triggers.map((t) => t.getHandlerFunction()), ['continueRefresh']);
+  env.run('continueRefresh()');                                              // всё ещё не готов — ждём дальше
+  assert.strictEqual(env.props.script.PENDING_ROWS, '[2]');
+  const gaCalls = env.sheets.GA4.writes.length;
+  env.routes.find((r) => r.match('https://doubleclickbidmanager.googleapis.com/v2/queries/777/reports/888', {})).reply =
+    { body: { metadata: { status: { state: 'DONE' }, googleCloudStoragePath: 'https://storage.googleapis.com/x.csv' } } };
+  env.run('continueRefresh()');
+  assert.ok(/^✅ OK/.test(cfg.data[1][9]), cfg.data[1][9]);
+  assert.strictEqual(env.sheets.DV.getLastRow(), 3);
+  assert.strictEqual(env.sheets.GA4.writes.length, gaCalls);                // GA4 при перепроверке не перезапускался
+  assert.strictEqual(st.created, 1);                                         // задание создано один раз
+  assert.ok(!('PENDING_ROWS' in env.props.script));
+  assert.strictEqual(env.triggers.length, 0);
+});
+
+test('Ожидание отчёта: предел 90 минут → ошибка и удаление задания; перепроверка при нехватке времени не трогает другие строки', () => {
+  const env = makeEnv(); env.load('Code.gs'); fakeClock(env);
+  const st = dvRoutes(env, 1e9);
+  const c = `{account:'123456', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}}`;
+  assert.throws(() => env.run(`dv360_(${c})`), /ASYNC_PENDING/);
+  const key = Object.keys(env.props.script).find((k) => k.startsWith('ASYNC_DV360_'));
+  const job = JSON.parse(env.props.script[key]); job.created -= 91 * 60 * 1000; env.props.script[key] = json(job);
+  assert.throws(() => env.run(`dv360_(${c})`), /не сформировался за 90 мин/);
+  assert.ok(!(key in env.props.script)); assert.strictEqual(st.deleted, 1);
+
+  const { env: e2, cfg } = ga4Env();
+  e2.AnalyticsData.Properties.runReport = () => { throw new Error('TIME_BUDGET'); };
+  cfg.data[1] = [true, 'GA4', '1', 'A', 'LAST_3_DAYS', '', 'date', 'sessions', '', 'OLD', '', ''];
+  cfg.data[2] = [true, 'GA4', '2', 'B', 'LAST_3_DAYS', '', 'date', 'sessions', '', '', '', ''];
+  e2.props.script.PENDING_ROWS = '[3]';
+  e2.run('continueRefresh()');                                               // перепроверка только строки 3
+  assert.strictEqual(cfg.data[1][9], 'OLD');                                 // строка 2 не запускалась
+  assert.strictEqual(e2.props.script.PENDING_ROWS, '[3]');
+  assert.ok(!('RESUME_ROW' in e2.props.script));
+});
+
+const CM_CSV = 'Campaign Manager 360 Report\nReport Name,gs_x\nDate Range,2026-10-01 - 2026-10-02\n\nReport Fields\n' +
+  'Date,Campaign,Campaign ID,Impressions,Clicks,Media Cost\n2026-10-01,Camp A,1234567890123456789,100,1,0.5\n' +
+  '2026-10-02,=CMD(),2,200,2,1\nGrand Total:,,,300,3,1.5\n';
+
+test('CM360: профиль по умолчанию, отчёт v5, ожидание файла, alt=media, удаление отчёта, разбор CSV', () => {
+  const env = makeEnv(); env.load('Code.gs'); fakeClock(env);
+  let polls = 0, del = 0, body;
+  const API = 'https://dfareporting.googleapis.com/dfareporting/v5/';
+  env.routes.push({ match: (u, o) => o.method === 'delete', reply: () => { del++; return { body: '' }; } });
+  env.routes.push({ match: (u) => u === API + 'userprofiles', reply: { body: { items: [{ profileId: '42' }, { profileId: '43' }] } } });
+  env.routes.push({ match: (u) => u === API + 'userprofiles/42/reports', reply: (u, o) => { body = JSON.parse(o.payload); return { body: { id: '9' } }; } });
+  env.routes.push({ match: (u) => u === API + 'userprofiles/42/reports/9/run', reply: { body: { id: '5', status: 'PROCESSING' } } });
+  env.routes.push({ match: (u) => u === API + 'reports/9/files/5', reply: () => ({ body: { status: ++polls < 3 ? 'PROCESSING' : 'REPORT_AVAILABLE' } }) });
+  env.routes.push({ match: (u) => u === API + 'reports/9/files/5?alt=media', reply: { body: CM_CSV } });
+  const t = env.run(`cm360_({account:'', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
+  assert.deepStrictEqual(body.criteria, { dateRange: { startDate: '2026-10-01', endDate: '2026-10-02' }, dimensions: [{ name: 'date' }, { name: 'campaign' }], metricNames: ['impressions', 'clicks', 'mediaCost'] });
+  assert.strictEqual(body.format, 'CSV'); assert.strictEqual(body.type, 'STANDARD');
+  assert.strictEqual(polls, 3); assert.strictEqual(del, 1);
+  assert.ok(env.fetchLog.find((f) => f.url.endsWith('?alt=media')).opts.headers.Authorization === 'Bearer GOOGLE_TOKEN');
+  assert.deepStrictEqual(JSON.parse(json(t.headers)), ['date', 'campaign', 'campaign_id', 'impressions', 'clicks', 'media_cost']);
+  assert.deepStrictEqual(JSON.parse(json(t.rows)), [['2026-10-01', 'Camp A', '1234567890123456789', 100, 1, 0.5], ['2026-10-02', '=CMD()', '2', 200, 2, 1]]);
+  env.run(`writeTable_('CM', ${json(t)}, {from:'2026-10-01',to:'2026-10-02'}, {mode:''})`);
+  assert.strictEqual(env.sheets.CM.data[2][1], '=CMD()');                   // формула из названия — текстом
+  assert.throws(() => env.run(`cm360_({account:'x1', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`), /только цифры/);
+});
+
+test('Манифест v2.7: права DV360/CM360 и адрес Cloud Storage для файлов DV360', () => {
+  const m = JSON.parse(fs.readFileSync(path.join(ROOT, 'appsscript.json'), 'utf8'));
+  ['https://www.googleapis.com/auth/doubleclickbidmanager', 'https://www.googleapis.com/auth/dfareporting'].forEach((x) => assert.ok(m.oauthScopes.includes(x), x));
+  ['https://doubleclickbidmanager.googleapis.com/', 'https://dfareporting.googleapis.com/', 'https://storage.googleapis.com/'].forEach((x) => assert.ok(m.urlFetchWhitelist.includes(x), x));
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

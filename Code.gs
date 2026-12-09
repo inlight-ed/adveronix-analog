@@ -5,13 +5,13 @@
  * от вечных повторов, ретраи по кодам площадок, Telegram-алерты, защита листов.
  *
  * Источники: META, TIKTOK, GA4, GSC, YANDEX_DIRECT, YANDEX_METRIKA, APPSFLYER, ADJUST, CALLRAIL, AIRTABLE, TYPEFORM,
- *            SA360, BIGQUERY, JDBC.
+ *            SA360, BIGQUERY, JDBC, DV360, CM360.
  * Google Ads — отдельный скрипт GoogleAds.js (запускается внутри кабинета).
  */
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.6';
+const VERSION = '2.7';
 
 const CONFIG_SHEET = 'Отчёты';
 const META_API_VERSION = 'v26.0';
@@ -76,7 +76,9 @@ const CONNECTORS = {
   TYPEFORM: typeform_,
   SA360: sa360_,
   BIGQUERY: bigQuery_,
-  JDBC: jdbc_
+  JDBC: jdbc_,
+  DV360: dv360_,
+  CM360: cm360_
 };
 
 // Источники, где колонка «Метрики / поля» — запрос целиком (SQL / язык запросов SA360), запятые не разбираются
@@ -266,7 +268,11 @@ function refreshAll() {
 function runFrom_(startRow) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) { toast_('Уже идёт обновление — дождитесь окончания.'); return; }
-  try { startRun_(true); runLocked_(startRow); } finally { lock.releaseLock(); }
+  try {
+    startRun_(true);
+    PropertiesService.getScriptProperties().deleteProperty('PENDING_ROWS');   // новый прогон — с чистого листа
+    runLocked_(startRow);
+  } finally { lock.releaseLock(); }
 }
 
 /** Продолжение после паузы или жёсткого обрыва (вызывается временным триггером). */
@@ -276,14 +282,22 @@ function continueRefresh() {
   try {
     deleteTriggersFor_('continueRefresh');
     startRun_(false);   // докачка продолжает тот же прогон
-    const start = Number(PropertiesService.getScriptProperties().getProperty('RESUME_ROW') || 2);
-    runLocked_(start);
+    const props = PropertiesService.getScriptProperties();
+    const resume = props.getProperty('RESUME_ROW');
+    if (resume) runLocked_(Number(resume));
+    else runLocked_(2, pendingRows_());   // перепроверка строк, ждущих отчёт площадки (⏳)
   } finally { lock.releaseLock(); }
 }
 
-function runLocked_(startRow) {
+function pendingRows_() {
+  try { return JSON.parse(PropertiesService.getScriptProperties().getProperty('PENDING_ROWS') || '[]'); } catch (e) { return []; }
+}
+
+/** onlyRows — перепроверить только эти строки (ждущие отчёт); иначе все строки начиная со startRow. */
+function runLocked_(startRow, onlyRows) {
   RUN_DEADLINE = Date.now() + MAX_RUNTIME_MS;
   const props = PropertiesService.getScriptProperties();
+  let pending = pendingRows_();
 
   // «Сторож»: если Google убьёт выполнение жёстко, триггер поднимет цепочку
   deleteTriggersFor_('continueRefresh');
@@ -291,18 +305,43 @@ function runLocked_(startRow) {
 
   const sh = getConfigSheet_();
   const last = sh.getLastRow();
-  for (let r = Math.max(2, startRow); r <= last; r++) {
+  const rows = [];
+  for (let r = Math.max(2, startRow); r <= last; r++) if (!onlyRows || onlyRows.indexOf(r) >= 0) rows.push(r);
+  pending = pending.filter(r => rows.indexOf(r) < 0);   // эти строки сейчас выполнятся заново
+  const savePending = () => { if (pending.length) props.setProperty('PENDING_ROWS', JSON.stringify(pending)); else props.deleteProperty('PENDING_ROWS'); };
+  // нехватка времени: обычный прогон продолжится со строки r; перепроверка «⏳» — вернёт оставшиеся строки в ожидание,
+  // чтобы не перезапускать строки, которые уже выполнились в основном прогоне
+  const pause = k => {
+    if (onlyRows) {
+      pending = pending.concat(rows.slice(k));
+      savePending();
+      props.deleteProperty('RESUME_ROW');
+      deleteTriggersFor_('continueRefresh');
+      ScriptApp.newTrigger('continueRefresh').timeBased().after(60 * 1000).create();
+    } else { savePending(); scheduleResume_(rows[k]); }
+  };
+
+  for (let k = 0; k < rows.length; k++) {
+    const r = rows[k];
     const row = sh.getRange(r, 1, 1, HEADERS.length).getValues()[0];
     if (row[COL.ON - 1] !== true || !String(row[COL.SOURCE - 1]).trim()) continue;
-    if (RUN_DEADLINE - Date.now() < ROW_TIME_RESERVE_MS) { scheduleResume_(r); return; }
+    if (RUN_DEADLINE - Date.now() < ROW_TIME_RESERVE_MS) { pause(k); return; }
     props.setProperty('RESUME_ROW', String(r));   // маркер ДО запуска строки
     const res = runRow_(sh, r, row);
-    if (res === 'RESUME') { scheduleResume_(r); return; }
+    if (res === 'RESUME') { pause(k); return; }
+    if (res === 'PENDING') { pending.push(r); continue; }
     if (res && res.error) pushError_('Строка ' + r + ' [' + row[COL.SOURCE - 1] + ' → ' + row[COL.SHEET - 1] + ']: ' + res.error);
   }
 
-  deleteTriggersFor_('continueRefresh');
   props.deleteProperty('RESUME_ROW');
+  savePending();
+  if (pending.length) {   // остались отчёты, которые площадка ещё формирует — перепроверим только их
+    deleteTriggersFor_('continueRefresh');
+    ScriptApp.newTrigger('continueRefresh').timeBased().after(PENDING_RECHECK_MS).create();
+    toast_('Ждём отчёты площадок (строки ' + pending.join(', ') + ') — перепроверю через пару минут.');
+    return;
+  }
+  deleteTriggersFor_('continueRefresh');
   clearAttempts_();
   flushErrors_();
   toast_('Обновление завершено.');
@@ -313,6 +352,14 @@ function startRun_(fresh) {
   const props = PropertiesService.getScriptProperties();
   RUN_ID = (!fresh && props.getProperty('RUN_ID')) || Utilities.getUuid();
   props.setProperty('RUN_ID', RUN_ID);
+  if (fresh) {   // забытые задания асинхронных отчётов (параметры строки поменялись) — удаляем через сутки
+    props.getKeys().forEach(k => {
+      if (k.indexOf('ASYNC_') !== 0) return;
+      let job = null;
+      try { job = JSON.parse(props.getProperty(k)); } catch (ignore) {}
+      if (!job || Date.now() - (job.created || 0) > 864e5) props.deleteProperty(k);
+    });
+  }
 }
 
 function scheduleResume_(r) {
@@ -360,6 +407,14 @@ function runRow_(sh, r, row, manual) {
     return table.warning ? { error: '⚠ ' + table.warning } : null;
   } catch (e) {
     const msg = String(e && e.message || e);
+    if (msg === 'ASYNC_PENDING') {   // площадка ещё формирует отчёт — это не попытка, а ожидание
+      if (attempts > 1) props.setProperty(attKey, String(attempts - 1)); else props.deleteProperty(attKey);
+      sh.getRange(r, COL.STATUS).setValue(manual
+        ? '⏳ Площадка формирует отчёт — нажмите «Обновить выбранную строку» ещё раз через пару минут'
+        : '⏳ Площадка формирует отчёт — проверю через пару минут (до ' + Math.round(ASYNC_MAX_MS / 60000) + ' мин)');
+      SpreadsheetApp.flush();
+      return 'PENDING';
+    }
     if (msg === 'TIME_BUDGET') {
       if (attempts >= MAX_ROW_ATTEMPTS) {
         props.deleteProperty(attKey);
@@ -1084,6 +1139,186 @@ function jdbcCell_(s, type) {
   return s;
 }
 
+// ===================== АСИНХРОННЫЕ ОТЧЁТЫ (DV360, CM360) =====================
+
+const ASYNC_POLL_MS = 10 * 1000;           // пауза между проверками готовности внутри запуска
+const ASYNC_WAIT_MS = 60 * 1000;           // сколько ждём отчёт внутри одного запуска, потом — «⏳» и дальше по строкам
+const ASYNC_MAX_MS = 90 * 60 * 1000;       // предел ожидания одного отчёта
+const PENDING_RECHECK_MS = 2 * 60 * 1000;  // через сколько перепроверять строки «⏳»
+
+/** Короткий хэш строки (16 hex-символов SHA-256). */
+function hash_(s) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(s), Utilities.Charset.UTF_8);
+  return bytes.map(b => ('0' + (b & 0xff).toString(16)).slice(-2)).join('').slice(0, 16);
+}
+
+/**
+ * Отчёт, который площадка формирует асинхронно (от минут до часа).
+ * Задание создаётся один раз и запоминается по хэшу параметров: следующие запуски проверяют то же задание.
+ * Не готово — исключение ASYNC_PENDING: строка получает «⏳», прогон идёт дальше, строка перепроверяется позже.
+ * api = { name, create() → job, poll(job) → 'DONE' | 'RUNNING' | 'FAILED', fetch(job) → текст, cleanup(job) }
+ */
+function asyncReport_(api, params) {
+  const props = PropertiesService.getScriptProperties();
+  const key = 'ASYNC_' + api.name + '_' + hash_(JSON.stringify(params));
+  let job = null;
+  try { job = JSON.parse(props.getProperty(key) || 'null'); } catch (ignore) {}
+  if (job && Date.now() - job.created > ASYNC_MAX_MS) {
+    props.deleteProperty(key);
+    try { api.cleanup(job); } catch (ignore) {}
+    throw new Error(api.name + ': отчёт не сформировался за ' + Math.round(ASYNC_MAX_MS / 60000) + ' мин — сузьте период или разбивки');
+  }
+  if (!job) {
+    job = api.create();
+    job.created = Date.now();
+    props.setProperty(key, JSON.stringify(job));
+  }
+  const until = Math.min(Date.now() + ASYNC_WAIT_MS, RUN_DEADLINE ? RUN_DEADLINE - CHECK_MARGIN_MS : Infinity);
+  while (true) {
+    checkTime_();
+    const state = api.poll(job);
+    if (state === 'DONE') {
+      const text = api.fetch(job);
+      props.deleteProperty(key);
+      try { api.cleanup(job); } catch (ignore) {}
+      return text;
+    }
+    if (state === 'FAILED') {
+      props.deleteProperty(key);
+      try { api.cleanup(job); } catch (ignore) {}
+      throw new Error(api.name + ': площадка не смогла сформировать отчёт — проверьте совместимость разбивок и метрик');
+    }
+    props.setProperty(key, JSON.stringify(job));   // poll мог дописать в job идентификаторы
+    if (Date.now() + ASYNC_POLL_MS > until) throw new Error('ASYNC_PENDING');
+    Utilities.sleep(ASYNC_POLL_MS);
+  }
+}
+
+/** Запрос к Google API без разбора ответа (удаление временных отчётов). */
+function googleDelete_(url) {
+  UrlFetchApp.fetch(url, { method: 'delete', muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() } });
+}
+
+/** Строки CSV-отчёта → таблица: заголовки snake_case, даты 2026/10/01 → 2026-10-01, без пустых и итоговых строк. */
+function reportRows_(header, body) {
+  const headers = header.map(snake_);
+  const rows = [];
+  for (const cells of body) {
+    if (cells.length !== header.length || cells.every(v => String(v).trim() === '')) break;   // конец блока данных
+    if (String(cells[0]).trim() === '' || /^grand total/i.test(String(cells[0]))) continue;   // строка итогов
+    rows.push(headers.map((h, i) => {
+      let v = cells[i] === undefined ? '' : String(cells[i]);
+      if (/^\d{4}\/\d{2}\/\d{2}$/.test(v)) v = v.replace(/\//g, '-');
+      return normalize_(h, v);
+    }));
+  }
+  return { headers: headers, rows: rows };
+}
+
+// ===================== DISPLAY & VIDEO 360 (Bid Manager API v2) =====================
+
+const DV360_API = 'https://doubleclickbidmanager.googleapis.com/v2/';
+
+/** ID — advertiser id (несколько — через запятую). Разбивки — FILTER_*, метрики — METRIC_*, тип отчёта — в «Уровне». */
+function dv360_(c) {
+  const dims = c.dims.length ? c.dims : ['FILTER_DATE', 'FILTER_ADVERTISER', 'FILTER_INSERTION_ORDER'];
+  const metrics = c.metrics.length ? c.metrics : ['METRIC_IMPRESSIONS', 'METRIC_CLICKS', 'METRIC_MEDIA_COST_ADVERTISER'];
+  let filters = splitList_(c.account).map(id => {
+    if (!/^\d+$/.test(id)) throw new Error('DV360: ID рекламодателя — только цифры (несколько — через запятую)');
+    return { type: 'FILTER_ADVERTISER', value: id };
+  });
+  if (c.extra.filters) {
+    try { filters = JSON.parse(c.extra.filters); } catch (ignore) { throw new Error('DV360: filters должен быть JSON-массивом [{"type":"FILTER_PARTNER","value":"123"}]'); }
+  }
+  if (!filters.length) throw new Error('DV360: укажите ID рекламодателя или filters в «Доп. параметрах»');
+  const ymd = s => { const p = s.split('-').map(Number); return { year: p[0], month: p[1], day: p[2] }; };
+  const query = {
+    metadata: {
+      title: 'gs_' + hash_(JSON.stringify([filters, dims, metrics, c.from, c.to])),
+      dataRange: { range: 'CUSTOM_DATES', customStartDate: ymd(c.from), customEndDate: ymd(c.to) },
+      format: 'CSV'
+    },
+    params: { type: c.level || 'STANDARD', groupBys: dims, filters: filters, metrics: metrics },
+    schedule: { frequency: 'ONE_TIME' }
+  };
+  const auth = () => ({ Authorization: 'Bearer ' + ScriptApp.getOAuthToken() });
+  const post = (url, body) => fetchJson_(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body || {}), headers: auth() });
+
+  const text = asyncReport_({
+    name: 'DV360',
+    create: () => {
+      const q = post(DV360_API + 'queries', query);
+      if (!q.queryId) throw new Error('DV360: площадка не вернула queryId');
+      const rep = post(DV360_API + 'queries/' + q.queryId + ':run', {});
+      return { queryId: String(q.queryId), reportId: String((rep.key && rep.key.reportId) || '') };
+    },
+    poll: job => {
+      const rep = fetchJson_(DV360_API + 'queries/' + job.queryId + '/reports/' + job.reportId, { headers: auth() });
+      const st = rep.metadata && rep.metadata.status && rep.metadata.status.state;
+      if (st === 'DONE') job.url = rep.metadata.googleCloudStoragePath;
+      return st === 'DONE' ? 'DONE' : st === 'FAILED' ? 'FAILED' : 'RUNNING';
+    },
+    // ссылка на файл в Cloud Storage уже подписана — токен туда не отправляем
+    fetch: job => {
+      if (!/^https:\/\/storage\.googleapis\.com\//.test(job.url || '')) throw new Error('DV360: неожиданная ссылка на файл отчёта');
+      return fetchText_(job.url, {});
+    },
+    cleanup: job => googleDelete_(DV360_API + 'queries/' + job.queryId)   // не копим временные запросы в DV360
+  }, query);
+
+  const all = Utilities.parseCsv(text);
+  if (!all.length) return { headers: ['date'], rows: [] };
+  return reportRows_(all[0], all.slice(1));
+}
+
+// ===================== CAMPAIGN MANAGER 360 (API v5) =====================
+
+const CM360_API = 'https://dfareporting.googleapis.com/dfareporting/v5/';
+
+/** ID — profile id (пусто — первый профиль аккаунта Google). Разбивки и метрики — имена из Report Builder API. */
+function cm360_(c) {
+  const auth = () => ({ Authorization: 'Bearer ' + ScriptApp.getOAuthToken() });
+  const post = (url, body) => fetchJson_(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body || {}), headers: auth() });
+  let profileId = c.account.replace(/\s+/g, '');
+  if (profileId && !/^\d+$/.test(profileId)) throw new Error('CM360: profile id — только цифры');
+  if (!profileId) {
+    const items = fetchJson_(CM360_API + 'userprofiles', { headers: auth() }).items || [];
+    if (!items.length) throw new Error('CM360: у этого аккаунта Google нет профилей Campaign Manager 360');
+    profileId = String(items[0].profileId);
+  }
+  const dims = c.dims.length ? c.dims : ['date', 'campaign'];
+  const metrics = c.metrics.length ? c.metrics : ['impressions', 'clicks', 'mediaCost'];
+  const report = {
+    name: 'gs_' + hash_(JSON.stringify([profileId, dims, metrics, c.from, c.to])),
+    type: c.level || 'STANDARD',
+    format: 'CSV',
+    criteria: { dateRange: { startDate: c.from, endDate: c.to }, dimensions: dims.map(n => ({ name: n })), metricNames: metrics }
+  };
+  const base = CM360_API + 'userprofiles/' + profileId + '/reports';
+
+  const text = asyncReport_({
+    name: 'CM360',
+    create: () => {
+      const rep = post(base, report);
+      if (!rep.id) throw new Error('CM360: площадка не вернула id отчёта');
+      const file = post(base + '/' + rep.id + '/run', {});
+      return { profileId: profileId, reportId: String(rep.id), fileId: String(file.id || '') };
+    },
+    poll: job => {
+      const f = fetchJson_(CM360_API + 'reports/' + job.reportId + '/files/' + job.fileId, { headers: auth() });
+      return f.status === 'REPORT_AVAILABLE' ? 'DONE' : f.status === 'PROCESSING' || f.status === 'QUEUED' ? 'RUNNING' : 'FAILED';
+    },
+    fetch: job => fetchText_(CM360_API + 'reports/' + job.reportId + '/files/' + job.fileId + '?alt=media', { headers: auth() }),
+    cleanup: job => googleDelete_(CM360_API + 'userprofiles/' + job.profileId + '/reports/' + job.reportId)
+  }, report);
+
+  // CSV CM360: сначала сведения об отчёте, затем строка «Report Fields», заголовки, данные и «Grand Total»
+  const all = Utilities.parseCsv(text);
+  const at = all.findIndex(r => String(r[0]).trim() === 'Report Fields');
+  if (at < 0 || !all[at + 1]) return { headers: ['date'], rows: [] };
+  return reportRows_(all[at + 1], all.slice(at + 2));
+}
+
 // ===================== АВТООБНОВЛЕНИЕ =====================
 
 function enableDailyTrigger() {
@@ -1104,6 +1339,7 @@ function disableTriggers() {
   deleteTriggersFor_('continueRefresh');
   const props = PropertiesService.getScriptProperties();
   props.deleteProperty('RESUME_ROW');
+  props.deleteProperty('PENDING_ROWS');
   props.deleteProperty('RUN_ERRORS');
   clearAttempts_();
   SpreadsheetApp.getUi().alert('Автообновление выключено.');
@@ -1570,7 +1806,7 @@ function isIdField_(h) {
 
 /** Текстовые разбивки (названия, запросы, страницы): не превращаем в числа — «007» и «2024» остаются как есть. */
 function isTextField_(h) {
-  return /(^|[._:a-z])(query|page|keyword|search_?term|criterion|name|url|path|title|landing_?page|campaign|source|medium|term|content|agency|partner|partner_name|geo|tracker|network|adgroup|creative|country|phone|phone_number|direction|status|currency|platform|channel)$/i.test(String(h));
+  return /(^|[._:a-z])(query|page|keyword|search_?term|criterion|name|url|path|title|landing_?page|campaign|source|medium|term|content|agency|partner|partner_name|geo|tracker|network|adgroup|creative|country|phone|phone_number|direction|status|platform|channel)$/i.test(String(h));
 }
 
 function normalize_(header, v) {

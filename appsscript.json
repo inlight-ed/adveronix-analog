@@ -24,7 +24,9 @@
     "https://www.googleapis.com/auth/analytics.readonly",
     "https://www.googleapis.com/auth/webmasters.readonly",
     "https://www.googleapis.com/auth/doubleclicksearch",
-    "https://www.googleapis.com/auth/bigquery.readonly"
+    "https://www.googleapis.com/auth/bigquery.readonly",
+    "https://www.googleapis.com/auth/doubleclickbidmanager",
+    "https://www.googleapis.com/auth/dfareporting"
   ],
   "urlFetchWhitelist": [
     "https://graph.facebook.com/",
@@ -34,6 +36,9 @@
     "https://oauth.yandex.ru/",
     "https://searchconsole.googleapis.com/",
     "https://searchads360.googleapis.com/",
+    "https://doubleclickbidmanager.googleapis.com/",
+    "https://dfareporting.googleapis.com/",
+    "https://storage.googleapis.com/",
     "https://api.telegram.org/",
     "https://hq1.appsflyer.com/",
     "https://automate.adjust.com/",
