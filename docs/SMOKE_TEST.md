@@ -51,10 +51,10 @@
 | APPSFLYER | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): agg-data/export/app/{app}/{report}/v5 |
 | ADJUST | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): reports-service/report, date_period, app_token__in |
 | CALLRAIL | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): v3 calls.json, per_page 250, offset-пагинация (CallRail рекомендует relative — после заморозки) |
-| AIRTABLE | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): v0, pageSize 100, offset, fields[] |
-| TYPEFORM | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): responses, page_size 1000, before; только US-адрес API |
+| AIRTABLE | 09-12-2026 | 2.21 | Claude + Э. Бондарев | ✅ Вживую: бесплатный аккаунт, 3 записи, снимок, 2 прогона без задвоения. ИИ-поле писалось как JSON — исправлено в 2.22 |
+| TYPEFORM | 09-12-2026 | 2.21 | Claude + Э. Бондарев | ⚠ Частично вживую: токен (только responses:read) и запрос к API — SUCCESS, 0 ответов. Отправить ответы не удалось: form.typeform.com не открывается из сети проверяющего. Выгрузку самих ответов проверить отдельно |
 | SA360 | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): v0 searchAds360:search, pageToken |
-| BIGQUERY | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): Jobs.query, dry run, maximumBytesBilled |
+| BIGQUERY | 09-12-2026 | 2.21 | Claude + Э. Бондарев | ✅ Вживую: песочница, `bigquery-public-data.google_trends.top_terms`, LAST_14_DAYS — 11 дней; 2 прогона без задвоения |
 | JDBC | 09-12-2026 | 2.21 | Claude + Э. Бондарев | ✅ Вживую: публичная PostgreSQL (RNAcentral), снимок 59 строк, 2 прогона без задвоения. На 2.20 — FAILED «Invalid argument» (тайм-аут > 30 с), исправлено в 2.21 |
 | DV360 | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): Bid Manager API v2 — последняя версия; метрики по умолчанию действуют |
 | CM360 | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): dfareporting v5 (v4 снята) |

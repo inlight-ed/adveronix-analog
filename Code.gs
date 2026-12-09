@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.21';
+const VERSION = '2.22';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -167,6 +167,10 @@ function setupConfigSheet() {
     .setFontWeight('bold').setBackground('#1f2937').setFontColor('#ffffff').setWrap(true);
   sh.setFrozenRows(1);
 
+  // ID — текст до записи значений: иначе Sheets превращает длинный ID (TikTok, 19 цифр) в число 7E+18 и теряет цифры
+  if (sh.getMaxRows() < 51) sh.insertRowsAfter(sh.getMaxRows(), 51 - sh.getMaxRows());
+  sh.getRange(2, COL.ACCOUNT, sh.getMaxRows() - 1, 1).setNumberFormat('@');
+
   if (isNew || sh.getLastRow() < 2) {
     const examples = [
       [false, 'META', 'act_1234567890', 'Meta', 'LAST_30_DAYS', 'campaign', 'publisher_platform', 'campaign_name,impressions,clicks,spend,ctr,cpc,actions', ''],
@@ -179,7 +183,6 @@ function setupConfigSheet() {
     sh.getRange(2, 1, examples.length, examples[0].length).setValues(examples);
   }
 
-  if (sh.getMaxRows() < 51) sh.insertRowsAfter(sh.getMaxRows(), 51 - sh.getMaxRows());
   const rows = sh.getMaxRows() - 1;
   sh.getRange(2, COL.ON, rows, 1).insertCheckboxes();
   sh.getRange(2, COL.SOURCE, rows, 1).setDataValidation(
@@ -187,7 +190,6 @@ function setupConfigSheet() {
   sh.getRange(2, COL.PERIOD, rows, 1).setDataValidation(
     SpreadsheetApp.newDataValidation().requireValueInList(PERIODS, true).setAllowInvalid(true)
       .setHelpText('Можно выбрать из списка, указать LAST_N_DAYS (например LAST_60_DAYS), дату 09-12-2026 или диапазон 01-12-2026:09-12-2026 (01-12-2026: — по вчера)').build());
-  sh.getRange(2, COL.ACCOUNT, rows, 1).setNumberFormat('@');
 
   const widths = [50, 140, 190, 130, 120, 200, 220, 330, 220, 260, 140, 70, 220];
   widths.forEach((w, i) => sh.setColumnWidth(i + 1, w));
@@ -1177,7 +1179,9 @@ function airtable_(c) {
       const dv = dateField ? f[dateField] : rec.createdTime;
       const o = { date: dv ? String(dv).slice(0, 10) : '', id: rec.id };
       Object.keys(f).forEach(k => {
-        const v = f[k];
+        let v = f[k];
+        // ИИ-поля Airtable приходят объектом {state, value, isStale, …} — берём сам текст (value)
+        if (v && typeof v === 'object' && !Array.isArray(v) && 'state' in v && 'value' in v) v = v.value;
         o[k] = (v !== null && typeof v === 'object') ? JSON.stringify(v) : (v === null || v === undefined ? '' : v);
       });
       objs.push(o);
@@ -2734,7 +2738,7 @@ function getToken_(key) {
     if (t) return t;
   }
   throw new Error('Не задан ' + TOKEN_KEYS[key] + (TOKEN_SCOPE === 'personal' ? ' (ни личный, ни общий)' : ' (общий)') +
-    '. Меню «📊 Коннектор» → «Вход через OAuth» или «Ввести токены доступа».');
+    '. Меню «📊 Коннектор» → ' + (provider ? '«Вход через OAuth» или ' : '') + '«Ввести токены доступа».');
 }
 
 /**
