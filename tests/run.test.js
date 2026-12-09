@@ -1720,4 +1720,104 @@ test('Рассылка: плохой email, служебный лист, кво�
   assert.ok(mf.oauthScopes.includes('https://www.googleapis.com/auth/script.send_mail'));
 });
 
+// ---------- v2.15: сравнение периодов ----------
+function cmpEnv() {
+  const env = makeEnv(); env.load('Code.gs');
+  env.run(`writeTable_('Data', {headers:['date','campaign_name','spend','clicks','ctr','fx_rate'], rows:[
+    ['2026-11-05','A',100,10,0.1,500],['2026-11-06','B',50,5,0.1,500]]}, {from:'2026-11-01',to:'2026-11-30'}, {mode:''})`);
+  env.run(`writeTable_('Data', {headers:['date','campaign_name','spend','clicks','ctr','fx_rate'], rows:[
+    ['2026-12-05','A',150,15,0.1,500],['2026-12-06','C',30,3,0.1,500]]}, {from:'2026-12-01',to:'2026-12-31'}, {mode:''})`);
+  env.run('setupCompareSheet()');
+  env.sheets['Сравнение'].data[1] = [true, 'Data', '01-12-2026:31-12-2026', 'MOM', 'campaign_name', 'spend,clicks', 'Cmp', '', '', ''];
+  return env;
+}
+
+test('Сравнение MOM: суммы, дельты, pct; союз ключей (−100% и пусто); сортировка', () => {
+  const env = cmpEnv();
+  env.run('buildComparisons_()');
+  const t = env.sheets.Cmp;
+  assert.deepStrictEqual(t.data[0], ['campaign_name', 'spend', 'spend_prev', 'spend_delta', 'spend_delta_pct', 'clicks', 'clicks_prev', 'clicks_delta', 'clicks_delta_pct']);
+  assert.deepStrictEqual(t.data[1].slice(0, 5), ['A', 150, 100, 50, 50]);
+  assert.deepStrictEqual(t.data[2].slice(0, 5), ['C', 30, 0, 30, '']);     // новая кампания: prev=0 → pct пусто
+  assert.deepStrictEqual(t.data[3].slice(0, 5), ['B', 0, 50, -50, -100]);  // остановленная: −100%
+  assert.ok(/^✅ 01-12-2026–31-12-2026 vs 01-11-2026–30-11-2026/.test(env.sheets['Сравнение'].data[1][7]));
+});
+
+test('shiftMonths_: прижатие к концу месяца, високосный, обычный сдвиг', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  assert.strictEqual(env.run(`shiftMonths_('2026-03-31', -1)`), '2026-02-28');
+  assert.strictEqual(env.run(`shiftMonths_('2024-02-29', -12)`), '2023-02-28');
+  assert.strictEqual(env.run(`shiftMonths_('2026-12-09', -1)`), '2026-11-09');
+  assert.strictEqual(env.run(`shiftMonths_('2026-01-15', -3)`), '2025-10-15');
+  const w = JSON.parse(json(env.run(`compareWindow_('2026-12-01','2026-12-31','PREV')`)));
+  assert.deepStrictEqual(w, { from: '2026-10-31', to: '2026-11-30' });   // та же длина, непосредственно перед
+});
+
+test('Авто-метрики: ctr и fx_rate исключены, ID и дата исключены; textAll-строки суммируются', () => {
+  const env = cmpEnv();
+  env.sheets['Сравнение'].data[1][5] = '';   // авто
+  env.run('buildComparisons_()');
+  const h = env.sheets.Cmp.data[0];
+  assert.ok(h.includes('spend') && h.includes('clicks'));
+  assert.ok(!h.some(x => /ctr|fx_rate/.test(x)));
+  env.run(`writeTable_('T', {headers:['date','g','v'], rows:[['2026-12-01','x','7'],['2026-11-01','x','3']], textAll:true}, {from:'2026-11-01',to:'2026-12-31'}, {mode:'replace'})`);
+  env.sheets['Сравнение'].data[1] = [true, 'T', '01-12-2026:31-12-2026', 'MOM', 'g', '', 'Cmp2', '', '', ''];
+  env.run('buildComparisons_()');
+  assert.deepStrictEqual(env.sheets.Cmp2.data[1].slice(0, 4), ['x', 7, 3, 4]);
+});
+
+test('Сравнение: результат=источник, дубль цели, служебный лист — ❌; история не тронута', () => {
+  const env = cmpEnv();
+  env.sheets['Сравнение'].data[1][6] = 'Data';
+  env.run('buildComparisons_()');
+  assert.ok(/источник данных/.test(env.sheets['Сравнение'].data[1][7]));
+  assert.strictEqual(env.sheets.Data.data.length, 5);   // история цела
+  env.sheets['Сравнение'].data[1][6] = 'Cmp';
+  env.sheets['Сравнение'].data[2] = [true, 'Data', 'LAST_7_DAYS', 'PREV', '', 'spend', 'Cmp', '', '', ''];
+  env.run('buildComparisons_()');
+  assert.ok(/уже пишет строка/.test(env.sheets['Сравнение'].data[2][7]));
+  assert.throws(() => env.run(`writeTable_('Сравнение', {headers:['a'], rows:[[1]]}, {from:'x',to:'y'}, {mode:''})`), /Нельзя писать/);
+});
+
+test('Сравнение: заметки без даты игнорируются; нет колонки даты / колонки разбивки — понятная ❌', () => {
+  const env = cmpEnv();
+  env.sheets.Data.data.push(['', 'заметка', 999, 999, '', '']);
+  env.run('buildComparisons_()');
+  assert.deepStrictEqual(env.sheets.Cmp.data[1].slice(0, 2), ['A', 150]);   // 999 не попал
+  env.sheets['Сравнение'].data[1][4] = 'нет_такой';
+  env.run('buildComparisons_()');
+  assert.ok(/нет колонки «нет_такой»/.test(env.sheets['Сравнение'].data[1][7]));
+});
+
+test('Сравнение: лист истории «Отчётов» нельзя сделать листом результата; коэффициенты и охваты не суммируются; «50,5»', () => {
+  const env = cmpEnv();
+  const cfg = env.sheets['Отчёты'] = new Sheet('Отчёты');
+  cfg.data[0] = ['Вкл']; cfg.data[1] = [true, 'META', 'act_1', 'Meta', 'LAST_7_DAYS'];
+  env.sheets.Meta = new Sheet('Meta'); env.sheets.Meta.data = [['date', 'spend'], [new Date(Date.UTC(2026, 11, 5)), 1]];
+  env.sheets['Сравнение'].data[1][6] = 'Meta';
+  env.run('buildComparisons_()');
+  assert.ok(/пишет строка 2 «Отчётов»/.test(env.sheets['Сравнение'].data[1][7]), env.sheets['Сравнение'].data[1][7]);
+  assert.strictEqual(env.sheets.Meta.data.length, 2);                        // история цела
+  ['cost_per_conversion', 'value_per_conversion', 'position', 'reach', 'totalUsers', 'AvgCpc', 'bounceRate', 'Ctr', 'fx_rate', 'spend_delta_pct']
+    .forEach((h) => assert.ok(env.run(`isRatioField_(${json(h)})`), h));
+  ['spend', 'clicks', 'newUsers', 'Cost', 'impressions', 'conversions', 'media_cost_advertiser_currency']
+    .forEach((h) => assert.ok(!env.run(`isRatioField_(${json(h)})`), h));
+  env.run(`writeTable_('C', {headers:['date','g','v'], rows:[['2026-12-01','x','50,5'],['2026-11-01','x','0,5']], textAll:true}, {from:'2026-11-01',to:'2026-12-31'}, {mode:'replace'})`);
+  env.sheets['Сравнение'].data[1] = [true, 'C', '01-12-2026:31-12-2026', 'MOM', 'g', 'v', 'Cmp3', '', '', ''];
+  env.run('buildComparisons_()');
+  assert.deepStrictEqual(env.sheets.Cmp3.data[1].slice(0, 5), ['x', 50.5, 0.5, 50, 10000]);
+});
+
+test('Сравнение пересчитывается в конце прогона до рассылки — письмо несёт свежий лист сравнения', () => {
+  const env = cmpEnv();
+  const order = [];
+  env.MailApp = { sendEmail(o) { order.push('mail:' + o.attachments[0].data.split('\r\n')[1]); }, getRemainingDailyQuota: () => 100 };
+  env.run('setupEmailSheet()');
+  env.sheets['Рассылка'].data[1] = [true, 'Cmp', 'a@x.com', 'EVERY_RUN', '', '', '', ''];
+  const cfg = env.sheets['Отчёты'] = new Sheet('Отчёты'); cfg.data[0] = ['Вкл'];
+  env.run('refreshAll()');
+  assert.strictEqual(order.length, 1);
+  assert.ok(order[0].startsWith('mail:A;150;100;50;50'), order[0]);
+});
+
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

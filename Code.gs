@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.14';
+const VERSION = '2.15';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -21,6 +21,7 @@ const DATE_FORMAT = 'dd-mm-yyyy';
 const BASE_CURRENCY = 'USD';
 const RATES_SHEET = 'Курсы';
 const EMAIL_SHEET = 'Рассылка';
+const COMPARE_SHEET = 'Сравнение';
 // true — строки META, TIKTOK и YANDEX_DIRECT переводятся в BASE_CURRENCY сами: валюта кабинета берётся из API
 // (fx_from вписывать не нужно; fx_from=none — не переводить строку). false — только строки с fx_from=… .
 // Включая, перезагрузите историю большим периодом: иначе на листе смешаются старые суммы и новые в USD.
@@ -124,6 +125,9 @@ function onOpen() {
       .addItem('Создать / восстановить лист «Рассылка»', 'setupEmailSheet')
       .addItem('Отправить сейчас (мои и общие строки)', 'sendEmailsNow')
       .addItem('Тестовое письмо мне', 'sendTestEmail'))
+    .addSubMenu(SpreadsheetApp.getUi().createMenu('📈 Сравнение периодов')
+      .addItem('Создать / восстановить лист «Сравнение»', 'setupCompareSheet')
+      .addItem('Пересчитать сейчас', 'compareNow'))
     .addSeparator()
     .addItem('Включить ежедневное обновление', 'enableDailyTrigger')
     .addItem('Выключить автообновление', 'disableTriggers')
@@ -483,6 +487,7 @@ function runLocked_(startRow, onlyRows) {
   }
   deleteTriggersFor_('continueRefresh');
   clearAttempts_();
+  try { buildComparisons_(); } catch (e) { pushError_('📈 Сравнение: ' + String(e && e.message || e).slice(0, 300)); }
   try { sendEmails_(auto); } catch (e) { pushError_('📧 Рассылка: ' + String(e && e.message || e).slice(0, 300)); }
   flushErrors_();   // ошибки рассылки попадут в ту же Telegram-сводку
   toast_('Обновление завершено.');
@@ -2213,6 +2218,176 @@ function oauthDisconnect() {
   ui.alert('Отключено (' + scopeTitle_(scope) + '): ' + OAUTH[pid].title);
 }
 
+// ===================== СРАВНЕНИЕ ПЕРИОДОВ =====================
+// Лист «Сравнение»: строка = лист с данными + период + режим. Считается ИЗ ИСТОРИИ на листе —
+// второго запроса к API нет. PREV — предыдущий отрезок той же длины; MOM/QOQ/YOY — календарный
+// сдвиг окна на 1/3/12 мес (день прижимается к концу месяца: 31-03 → 28-02).
+// THIS_MONTH даёт «месяц-к-дате» против «месяца-к-дате». Пересчёт в конце прогона (до рассылки)
+// и вручную из меню. Токены не нужны: данные уже в таблице, результат общий для команды.
+
+const COMPARE_HEADERS = ['Вкл', 'Лист с данными', 'Период', 'Сравнить с', 'Разбивки (через запятую; пусто — итог)', 'Метрики (через запятую; пусто — авто)', 'Лист результата', 'Статус', 'Обновлено', 'Строк'];
+const CCOL = { ON: 1, SHEET: 2, PERIOD: 3, MODE: 4, DIMS: 5, METRICS: 6, TARGET: 7, STATUS: 8, UPDATED: 9, ROWS: 10 };
+const COMPARE_MODES = ['PREV', 'MOM', 'QOQ', 'YOY'];
+// Коэффициенты, доли и уникальные охваты суммировать по дням нельзя — авто-подбор метрик их исключает
+// (явный список в «Метриках» можно задать). Имена в CamelCase (AvgCpc, bounceRate) разбираются на слова.
+function isRatioField_(h) {
+  const w = String(h).replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (w.indexOf('per') >= 0 || /_delta(_pct)?$/.test(String(h))) return true;   // cost_per_conversion, value_per_…
+  if (w.indexOf('users') >= 0 && w.indexOf('new') < 0) return true;              // уникальные пользователи не складываются
+  return w.some(x => /^(ctr|cpc|cpm|cpv|cpe|cpa|cpp|cpi|ecpm|ecpc|ecpa|ecpi|roas|roi|cvr|rate|ratio|pct|percent|percentage|share|avg|average|bounce|frequency|position|reach|fx)$/.test(x));
+}
+
+function setupCompareSheet() {
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(COMPARE_SHEET);
+  const isNew = !sh;
+  if (isNew) sh = ss.insertSheet(COMPARE_SHEET);
+  sh.getRange(1, 1, 1, COMPARE_HEADERS.length).setValues([COMPARE_HEADERS])
+    .setFontWeight('bold').setBackground('#1f2937').setFontColor('#ffffff').setWrap(true);
+  sh.setFrozenRows(1);
+  if (isNew || sh.getLastRow() < 2) {
+    sh.getRange(2, 1, 1, COMPARE_HEADERS.length).setValues([[false, 'Meta', 'THIS_MONTH', 'MOM', 'campaign_name', 'spend,clicks', 'Сравнение — Meta', '', '', '']]);
+  }
+  if (sh.getMaxRows() < 31) sh.insertRowsAfter(sh.getMaxRows(), 31 - sh.getMaxRows());
+  const rows = sh.getMaxRows() - 1;
+  sh.getRange(2, CCOL.ON, rows, 1).insertCheckboxes();
+  sh.getRange(2, CCOL.MODE, rows, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation().requireValueInList(COMPARE_MODES, true).setAllowInvalid(false)
+      .setHelpText('PREV — предыдущий отрезок той же длины; MOM/QOQ/YOY — сдвиг на 1/3/12 мес. Окно сравнения должно быть в истории листа.').build());
+  const widths = [50, 180, 160, 120, 240, 260, 200, 320, 140, 70];
+  widths.forEach((w, i) => sh.setColumnWidth(i + 1, w));
+  ss.setActiveSheet(sh);
+  toast_('Лист «' + COMPARE_SHEET + '» готов. История листа должна покрывать окно сравнения (первая выгрузка — большим периодом).');
+}
+
+/** Меню: пересчитать сейчас, не дожидаясь конца прогона. */
+function compareNow() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error('Сейчас идёт обновление — попробуйте через минуту.');
+  try {
+    RUN_DEADLINE = Date.now() + MAX_RUNTIME_MS;
+    buildComparisons_();
+    flushErrors_();
+  } finally { lock.releaseLock(); }
+}
+
+/** Календарный сдвиг yyyy-MM-dd на n месяцев; день прижимается к концу целевого месяца. */
+function shiftMonths_(iso, n) {
+  const p = String(iso).split('-').map(Number);
+  const t = p[1] - 1 + n;
+  const y = p[0] + Math.floor(t / 12);
+  const m = ((t % 12) + 12) % 12;
+  const dim = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  const d = Math.min(p[2], dim);
+  return y + '-' + ('0' + (m + 1)).slice(-2) + '-' + ('0' + d).slice(-2);
+}
+
+/** Окно сравнения для текущего [from..to]. */
+function compareWindow_(from, to, mode) {
+  if (mode === 'PREV') {
+    const len = Math.round((Date.parse(to) - Date.parse(from)) / 864e5) + 1;
+    const pTo = new Date(Date.parse(from) - 864e5).toISOString().slice(0, 10);
+    const pFrom = new Date(Date.parse(pTo) - (len - 1) * 864e5).toISOString().slice(0, 10);
+    return { from: pFrom, to: pTo };
+  }
+  const n = mode === 'MOM' ? -1 : mode === 'QOQ' ? -3 : -12;
+  return { from: shiftMonths_(from, n), to: shiftMonths_(to, n) };
+}
+
+/** Пересчёт всех включённых строк «Сравнения». Ошибка строки не мешает остальным и не роняет прогон. */
+function buildComparisons_() {
+  const ss = SpreadsheetApp.getActive();
+  const sh = ss.getSheetByName(COMPARE_SHEET);
+  if (!sh || sh.getLastRow() < 2) return;
+  const tz = ss.getSpreadsheetTimeZone();
+  const rows = sh.getRange(2, 1, sh.getLastRow() - 1, COMPARE_HEADERS.length).getValues();
+  const sources = {};   // лист результата не может быть источником ни одной включённой строки
+  rows.forEach((row, i) => { if (row[CCOL.ON - 1] === true) sources[String(row[CCOL.SHEET - 1] || '').trim()] = i + 2; });
+  const targets = {};
+  let done = 0;
+  const num = v => typeof v === 'number' ? v : (typeof v === 'string' && /^-?\d+([.,]\d+)?$/.test(v.trim()) ? Number(v.trim().replace(',', '.')) : null);
+  // листы, куда пишут строки «Отчётов», — накопленная история: сравнение в них писать не должно
+  const reportSheets = {};
+  const cfgSh = ss.getSheetByName(CONFIG_SHEET);
+  if (cfgSh && cfgSh.getLastRow() >= 2) cfgSh.getRange(2, 1, cfgSh.getLastRow() - 1, COL.SHEET).getValues().forEach((v, i) => {
+    const src = String(v[COL.SOURCE - 1] || '').trim().toUpperCase();
+    if (src) reportSheets[String(v[COL.SHEET - 1] || '').trim() || src] = i + 2;
+  });
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i], r = i + 2;
+    if (row[CCOL.ON - 1] !== true) continue;
+    const name = String(row[CCOL.SHEET - 1] || '').trim();
+    const target = String(row[CCOL.TARGET - 1] || '').trim() || ('Сравнение — ' + name);
+    try {
+      if (RUN_DEADLINE && Date.now() > RUN_DEADLINE - 20 * 1000) {
+        sh.getRange(r, CCOL.STATUS).setValue('⏸ Не хватило времени — пересчитаю в следующий прогон');
+        continue;
+      }
+      if (!name) throw new Error('Укажите лист с данными');
+      const mode = String(row[CCOL.MODE - 1] || 'PREV').trim().toUpperCase();
+      if (COMPARE_MODES.indexOf(mode) < 0) throw new Error('Сравнить с: ' + COMPARE_MODES.join(', '));
+      if (sources[target]) throw new Error('Лист результата «' + target + '» — источник данных строки ' + sources[target] + ': история была бы перезаписана');
+      if (reportSheets[target]) throw new Error('В лист «' + target + '» пишет строка ' + reportSheets[target] + ' «Отчётов» — это история, выберите другой лист результата');
+      if (targets[target]) throw new Error('В лист «' + target + '» уже пишет строка ' + targets[target]);
+      const data = ss.getSheetByName(name);
+      if (!data || data.getLastRow() < 2) throw new Error('Лист «' + name + '» не найден или пуст');
+      if (data.getLastRow() * data.getLastColumn() > EMAIL_MAX_CELLS) throw new Error('Лист слишком большой — сделайте лист-сводку');
+      const cur = resolvePeriod_(row[CCOL.PERIOD - 1]);
+      const prev = compareWindow_(cur.from, cur.to, mode);
+      const vals = data.getRange(1, 1, data.getLastRow(), data.getLastColumn()).getValues();   // один проход на оба окна
+      const headers = vals[0].map(String);
+      const di = headers.findIndex(h => DATE_HEADER.test(h));
+      if (di < 0) throw new Error('На листе «' + name + '» нет колонки даты — сравнение по истории невозможно');
+      const dims = splitList_(row[CCOL.DIMS - 1]);
+      const dimIdx = dims.map(h => { const k = headers.indexOf(h); if (k < 0) throw new Error('Разбивки: нет колонки «' + h + '»'); return k; });
+      let metrics = splitList_(row[CCOL.METRICS - 1]);
+      if (!metrics.length) {
+        const numAt = {};
+        for (let k = 1; k < vals.length; k++) for (let j = 0; j < headers.length; j++) if (num(vals[k][j]) !== null) numAt[j] = true;
+        metrics = headers.filter((h, j) => j !== di && numAt[j] && !isIdField_(h) && !isRatioField_(h) && h !== ACCOUNT_HEADER);
+        if (!metrics.length) throw new Error('Не нашёл суммируемых метрик — задайте список явно');
+      }
+      const metIdx = metrics.map(h => { const k = headers.indexOf(h); if (k < 0) throw new Error('Метрики: нет колонки «' + h + '»'); return k; });
+      const A = {}, B = {};
+      for (let k = 1; k < vals.length; k++) {
+        const d = cellDate_(vals[k][di], tz);
+        if (!d) continue;   // заметки без даты — не данные
+        const inA = d >= cur.from && d <= cur.to, inB = d >= prev.from && d <= prev.to;
+        if (!inA && !inB) continue;
+        const key = dimIdx.length ? dimIdx.map(j => String(vals[k][j] === '' || vals[k][j] === null ? '(пусто)' : vals[k][j])).join('\u0001') : '(всего)';
+        const acc = inA ? A : B;
+        const sums = acc[key] || (acc[key] = metIdx.map(() => 0));
+        metIdx.forEach((j, t) => { const v = num(vals[k][j]); if (v !== null) sums[t] += v; });
+      }
+      const keys = uniq_(Object.keys(A).concat(Object.keys(B)));
+      if (!keys.length) throw new Error('Нет данных ни за ' + showDate_(cur.from) + '–' + showDate_(cur.to) + ', ни за ' + showDate_(prev.from) + '–' + showDate_(prev.to) + ' — дополните историю большим периодом');
+      const round6 = v => Math.round(v * 1e6) / 1e6;   // шум плавающей точки
+      const outHeaders = dims.length ? dims.slice() : ['Итог'];
+      metrics.forEach(h => outHeaders.push(h, h + '_prev', h + '_delta', h + '_delta_pct'));
+      const zero = metIdx.map(() => 0);
+      const first = dims.length || 1;   // индекс текущей первой метрики в строке результата
+      const outRows = keys.map(key => {
+        const a = (A[key] || zero).map(round6), b = (B[key] || zero).map(round6);
+        const o = dims.length ? key.split('\u0001') : ['(всего)'];
+        metrics.forEach((h, t) => {
+          const delta = round6(a[t] - b[t]);
+          o.push(a[t], b[t], delta, b[t] !== 0 ? Math.round(delta / b[t] * 10000) / 100 : '');
+        });
+        return o;
+      }).sort((x, y) => (y[first] || 0) - (x[first] || 0));
+      writeTable_(target, { headers: outHeaders, rows: outRows }, { from: cur.from, to: cur.to }, { mode: 'replace' });
+      targets[target] = r;
+      sh.getRange(r, CCOL.STATUS, 1, 3).setValues([['✅ ' + showDate_(cur.from) + '–' + showDate_(cur.to) + ' vs ' + showDate_(prev.from) + '–' + showDate_(prev.to), new Date(), outRows.length]]);
+      done++;
+    } catch (e) {
+      const msg = String(e && e.message || e).slice(0, 300);
+      sh.getRange(r, CCOL.STATUS).setValue('❌ ' + msg);
+      pushError_('📈 Сравнение, строка ' + r + ' [' + name + ']: ' + msg);
+    }
+  }
+  if (done) toast_('📈 Сравнение: листов пересчитано ' + done);
+}
+
 // ===================== EMAIL-РАССЫЛКА =====================
 // Лист «Рассылка»: строка = лист с данными + получатели. Письмо с CSV-вложением уходит в конце
 // успешного прогона (или вручную из меню). DAILY — не чаще раза в день, WEEKLY — раза в 7 дней,
@@ -2314,7 +2489,7 @@ function sendEmails_(auto) {
         sh.getRange(r, ECOL.STATUS).setValue('⏸ Не хватило времени — отправлю в следующий прогон');
         continue;   // отметку не ставим — письмо уйдёт в следующий прогон
       }
-      if (!name || name === CONFIG_SHEET || name === RATES_SHEET || name === EMAIL_SHEET) throw new Error('Укажите лист с данными (не служебный)');
+      if (!name || name === CONFIG_SHEET || name === RATES_SHEET || name === EMAIL_SHEET || name === COMPARE_SHEET) throw new Error('Укажите лист с данными (не служебный)');
       const freq = String(row[ECOL.FREQ - 1] || 'DAILY').trim().toUpperCase();
       if (EMAIL_FREQS.indexOf(freq) < 0) throw new Error('Частота: ' + EMAIL_FREQS.join(', '));
       const to = uniq_(splitList_(row[ECOL.TO - 1]).map(x => x.toLowerCase()));
@@ -2429,7 +2604,7 @@ function errorText_(json, text) {
 function writeTable_(name, table, range, cfg) {
   checkTime_();
   const ss = SpreadsheetApp.getActive();
-  if (name === CONFIG_SHEET || name === RATES_SHEET || name === EMAIL_SHEET) throw new Error('Нельзя писать данные в лист «' + name + '»');
+  if (name === CONFIG_SHEET || name === RATES_SHEET || name === EMAIL_SHEET || name === COMPARE_SHEET) throw new Error('Нельзя писать данные в лист «' + name + '»');
   const sh = ss.getSheetByName(name) || ss.insertSheet(name);
   const tz = ss.getSpreadsheetTimeZone();
   const mode = (cfg && cfg.mode) || (table.replace ? 'replace' : '');   // источник-снимок (Airtable) — перезапись
