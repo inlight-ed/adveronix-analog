@@ -18,6 +18,7 @@ class Sheet {
   getMaxRows() { return this.maxR; } getMaxColumns() { return this.maxC; }
   insertRowsAfter(_, n) { this.maxR += n; } insertColumnsAfter(_, n) { this.maxC += n; }
   setFrozenRows() {}
+  setColumnWidth() {}
   getProtections() { return this.protections; }
   protect() { const p = { setDescription() { return p; }, setWarningOnly() { return p; } }; this.protections.push(p); return p; }
   getRange(r, c, nr = 1, nc = 1) {
@@ -71,7 +72,9 @@ function makeEnv(extraGlobals = {}) {
   const env = {
     sheets, props, ui, routes: [], fetchLog: [], triggers: [], stateTokens: [], console,
     Utilities: {
-      formatDate: (d, tz, fmt) => (/HH:mm:ss/.test(fmt) ? d.toISOString().slice(0, 19).replace('T', ' ') : d.toISOString().slice(0, 10)),
+      // как Java SimpleDateFormat (в UTC): yyyy MM dd HH mm ss — mm здесь минуты, а не месяц
+      formatDate: (d, tz, fmt) => { const i = d.toISOString(); return fmt.replace('yyyy', i.slice(0, 4)).replace('MM', i.slice(5, 7)).replace('dd', i.slice(8, 10)).replace('HH', i.slice(11, 13)).replace('mm', i.slice(14, 16)).replace('ss', i.slice(17, 19)); },
+      newBlob: (data, type, name) => ({ data, type, name }),
       sleep: () => {}, getUuid: () => crypto.randomUUID(),
       parseCsv: (text) => text.split(/\r?\n/).filter((l) => l !== '').map((l) => {
         const out = []; let cur = '', q = false;
@@ -90,6 +93,7 @@ function makeEnv(extraGlobals = {}) {
     Session: { getEffectiveUser: () => ({ getEmail: () => env.userEmail }), getScriptTimeZone: () => 'UTC' },
     SpreadsheetApp: {
       getActive: () => Object.assign(ss, { toast() {} }),
+      newDataValidation: () => { const b = new Proxy({}, { get: () => () => b }); return b; },
       ProtectionType: { SHEET: 'SHEET' },
       flush() {},
       getUi: () => ({
@@ -1624,6 +1628,96 @@ test('Команда: автообновление при занятом зам�
   assert.deepStrictEqual([cfg.data[1][12], cfg.data[2][12]], ['', '']);
   const m = JSON.parse(fs.readFileSync(path.join(ROOT, 'appsscript.json'), 'utf8'));
   assert.ok(m.oauthScopes.includes('https://www.googleapis.com/auth/userinfo.email'));
+});
+
+// ---------- v2.14: email-рассылка ----------
+function mailEnv() {
+  const env = makeEnv(); env.load('Code.gs');
+  env.MailApp = { sent: [], quota: 100, sendEmail(o) { this.sent.push(o); }, getRemainingDailyQuota() { return this.quota; } };
+  env.userEmail = 'me@x.com';
+  env.run(`writeTable_('Data', {headers:['date','spend','campaign_name'], rows:[['2026-12-08', 10.5, 'A; B'], ['2026-12-09', 3, '=HYPERLINK("http://x")']]}, {from:'2026-12-08', to:'2026-12-09'}, {mode:''})`);
+  env.run('setupEmailSheet()');
+  env.sheets['Рассылка'].data[1] = [true, 'Data', 'a@x.com, b@x.com', 'DAILY', '', '', '', ''];
+  return env;
+}
+
+test('Рассылка DAILY: письмо с CSV (BOM, «;», дробь с запятой, даты дд-мм-гггг, защита от CSV-инъекции), повтора в тот же день нет', () => {
+  const env = mailEnv();
+  assert.deepStrictEqual(env.sheets['Рассылка'].data[0], JSON.parse(json(env.run('EMAIL_HEADERS'))));
+  env.run('RUN_ID = "r1"; sendEmails_(false)');
+  assert.strictEqual(env.MailApp.sent.length, 1);
+  const m = env.MailApp.sent[0];
+  assert.strictEqual(m.to, 'a@x.com,b@x.com');
+  assert.ok(m.subject.includes('Data') && m.subject.includes(env.run(`showDate_(Utilities.formatDate(new Date(), 'UTC', 'yyyy-MM-dd'))`)));
+  const csv = m.attachments[0].data;
+  assert.ok(csv.startsWith('﻿'));
+  const lines = csv.slice(1).split('\r\n');
+  assert.deepStrictEqual(lines[0], 'date;spend;campaign_name');
+  assert.deepStrictEqual(lines[1], '08-12-2026;10,5;"A; B"');                // дата как в DATE_FORMAT (не минуты!), дробь с запятой
+  assert.deepStrictEqual(lines[2], '09-12-2026;3;"\'=HYPERLINK(""http://x"")"');   // формула не выполнится в Excel
+  assert.ok(/^✅ отправлено/.test(env.sheets['Рассылка'].data[1][6]));
+  env.run('sendEmails_(false)');
+  assert.strictEqual(env.MailApp.sent.length, 1);
+});
+
+test('Рассылка: общую не дублирует другой участник; личная — только у владельца; авто — только SHARED_RUNNER', () => {
+  const env = mailEnv();
+  env.run('RUN_ID = "r1"; sendEmails_(false)');
+  env.asUser('other@x.com');
+  env.run('RUN_ID = "r2"; sendEmails_(false)');                               // другой участник жмёт «Отправить сейчас»
+  assert.strictEqual(env.MailApp.sent.length, 1);                            // отметка общей рассылки — общая
+  env.sheets['Рассылка'].data[1] = [true, 'Data', 'c@x.com', 'DAILY', '', 'me@x.com', '', ''];
+  env.run('sendEmails_(false)');
+  assert.strictEqual(env.MailApp.sent.length, 1);                            // чужая личная — не шлём
+  env.asUser('me@x.com');
+  env.run('sendEmails_(false)');
+  assert.strictEqual(env.MailApp.sent.length, 2);
+  env.sheets['Рассылка'].data[1] = [true, 'Data', 'd@x.com', 'DAILY', '', '', '', ''];
+  env.props.script.SHARED_RUNNER = 'other@x.com';
+  env.run('sendEmails_(true)');
+  assert.strictEqual(env.MailApp.sent.length, 2);
+  env.props.script.SHARED_RUNNER = 'me@x.com';
+  env.run('sendEmails_(true)');
+  assert.strictEqual(env.MailApp.sent.length, 3);
+});
+
+test('Рассылка EVERY_RUN — раз в прогон; WEEKLY — не раньше 7 дней; смена частоты и порядка строк не шлёт повторно', () => {
+  const env = mailEnv();
+  env.sheets['Рассылка'].data[1][3] = 'EVERY_RUN';
+  env.run('RUN_ID = "r1"; sendEmails_(false)'); env.run('sendEmails_(false)');
+  assert.strictEqual(env.MailApp.sent.length, 1);
+  env.run('RUN_ID = "r2"; sendEmails_(false)');
+  assert.strictEqual(env.MailApp.sent.length, 2);
+  env.sheets['Рассылка'].data[1][3] = 'WEEKLY';
+  env.run('RUN_ID = "r3"; sendEmails_(false)');
+  assert.strictEqual(env.MailApp.sent.length, 2);                            // сегодня уже отправляли
+  env.sheets['Рассылка'].data[3] = env.sheets['Рассылка'].data[1]; env.sheets['Рассылка'].data[1] = [false, '', '', '', '', '', '', ''];
+  env.run('sendEmails_(false)');
+  assert.strictEqual(env.MailApp.sent.length, 2);                            // строку передвинули — это та же рассылка
+});
+
+test('Рассылка: плохой email, служебный лист, квота, лимит получателей — ❌ и сводка ошибок; рассылка в конце прогона', () => {
+  const env = mailEnv();
+  const st = () => env.sheets['Рассылка'].data[1][6];
+  env.sheets['Рассылка'].data[1][2] = 'не-email'; env.run('sendEmails_(false)');
+  assert.ok(/^❌ Неверный email/.test(st()));
+  env.sheets['Рассылка'].data[1][2] = Array.from({ length: 11 }, (_, i) => 'u' + i + '@x.com').join(','); env.run('sendEmails_(false)');
+  assert.ok(/Больше 10 получателей/.test(st()));
+  env.sheets['Рассылка'].data[1][2] = 'a@x.com';
+  env.sheets['Рассылка'].data[1][1] = 'Отчёты'; env.run('sendEmails_(false)');
+  assert.ok(/не служебный/.test(st()));
+  env.sheets['Рассылка'].data[1][1] = 'Data'; env.MailApp.quota = 0; env.run('sendEmails_(false)');
+  assert.ok(/Квота/.test(st()));
+  assert.strictEqual(env.MailApp.sent.length, 0);
+  assert.ok(env.props.user.RUN_ERRORS);
+  assert.throws(() => env.run(`writeTable_('Рассылка', {headers:['a'], rows:[[1]]}, {from:'x',to:'y'}, {mode:''})`), /Нельзя писать/);
+  // конец обычного прогона → письмо уходит
+  env.MailApp.quota = 100;
+  const cfg = env.sheets['Отчёты'] = new Sheet('Отчёты'); cfg.data[0] = ['Вкл'];
+  env.run('refreshAll()');
+  assert.strictEqual(env.MailApp.sent.length, 1);
+  const mf = JSON.parse(fs.readFileSync(path.join(ROOT, 'appsscript.json'), 'utf8'));
+  assert.ok(mf.oauthScopes.includes('https://www.googleapis.com/auth/script.send_mail'));
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

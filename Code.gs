@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.13';
+const VERSION = '2.14';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -20,6 +20,7 @@ const DATE_FORMAT = 'dd-mm-yyyy';
 // Базовая валюта: суммы строк с fx_from=… переводятся в неё по листу «Курсы» (или fx_rate=…).
 const BASE_CURRENCY = 'USD';
 const RATES_SHEET = 'Курсы';
+const EMAIL_SHEET = 'Рассылка';
 // true — строки META, TIKTOK и YANDEX_DIRECT переводятся в BASE_CURRENCY сами: валюта кабинета берётся из API
 // (fx_from вписывать не нужно; fx_from=none — не переводить строку). false — только строки с fx_from=… .
 // Включая, перезагрузите историю большим периодом: иначе на листе смешаются старые суммы и новые в USD.
@@ -119,6 +120,10 @@ function onOpen() {
     .addItem('Настроить подключение к базе (JDBC)', 'setupJdbcProfile')
     .addItem('Курсы валют (перевод в ' + BASE_CURRENCY + ')', 'setupRatesSheet')
     .addItem('Настроить Telegram-алерты', 'setupTelegramAlerts')
+    .addSubMenu(SpreadsheetApp.getUi().createMenu('📧 Email-рассылка')
+      .addItem('Создать / восстановить лист «Рассылка»', 'setupEmailSheet')
+      .addItem('Отправить сейчас (мои и общие строки)', 'sendEmailsNow')
+      .addItem('Тестовое письмо мне', 'sendTestEmail'))
     .addSeparator()
     .addItem('Включить ежедневное обновление', 'enableDailyTrigger')
     .addItem('Выключить автообновление', 'disableTriggers')
@@ -478,7 +483,8 @@ function runLocked_(startRow, onlyRows) {
   }
   deleteTriggersFor_('continueRefresh');
   clearAttempts_();
-  flushErrors_();
+  try { sendEmails_(auto); } catch (e) { pushError_('📧 Рассылка: ' + String(e && e.message || e).slice(0, 300)); }
+  flushErrors_();   // ошибки рассылки попадут в ту же Telegram-сводку
   toast_('Обновление завершено.');
 }
 
@@ -2207,6 +2213,147 @@ function oauthDisconnect() {
   ui.alert('Отключено (' + scopeTitle_(scope) + '): ' + OAUTH[pid].title);
 }
 
+// ===================== EMAIL-РАССЫЛКА =====================
+// Лист «Рассылка»: строка = лист с данными + получатели. Письмо с CSV-вложением уходит в конце
+// успешного прогона (или вручную из меню). DAILY — не чаще раза в день, WEEKLY — раза в 7 дней,
+// EVERY_RUN — каждый прогон. «Чьи доступы»: email — только в прогоне этого участника;
+// пусто — общая (при автообновлении отправляет SHARED_RUNNER, как общие строки «Отчётов»).
+// Отметка «отправлено» общей рассылки — общая для команды, личной — у владельца: повторов нет, кто бы ни запускал.
+// Квота MailApp: 100 получателей/день (обычный аккаунт), 1500 (Workspace).
+
+const EMAIL_HEADERS = ['Вкл', 'Лист с данными', 'Получатели (email через запятую)', 'Частота', 'Тема (пусто — по умолчанию)', 'Чьи доступы (email; пусто — общие)', 'Статус', 'Отправлено'];
+const ECOL = { ON: 1, SHEET: 2, TO: 3, FREQ: 4, SUBJECT: 5, OWNER: 6, STATUS: 7, SENT: 8 };
+const EMAIL_FREQS = ['DAILY', 'WEEKLY', 'EVERY_RUN'];
+const EMAIL_MAX_RECIPIENTS = 10;       // защита от случайной рассылки «всем»
+const EMAIL_MAX_CELLS = 500000;        // лист больше — не собираем (время/память прогона)
+const EMAIL_MAX_CSV = 5 * 1024 * 1024; // ~5 МБ текста; лимит письма Gmail — 25 МБ
+// Разделитель CSV: «;» и запятая в дробях — так файл сразу открывается по колонкам в Excel с русской локалью.
+// Для английской локали поставьте ',' (тогда дроби будут с точкой).
+const CSV_DELIMITER = ';';
+
+function setupEmailSheet() {
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(EMAIL_SHEET);
+  const isNew = !sh;
+  if (isNew) sh = ss.insertSheet(EMAIL_SHEET);
+  sh.getRange(1, 1, 1, EMAIL_HEADERS.length).setValues([EMAIL_HEADERS])
+    .setFontWeight('bold').setBackground('#1f2937').setFontColor('#ffffff').setWrap(true);
+  sh.setFrozenRows(1);
+  if (isNew || sh.getLastRow() < 2) {
+    sh.getRange(2, 1, 1, EMAIL_HEADERS.length).setValues([[false, 'Meta', 'team@example.com', 'DAILY', '', '', '', '']]);
+  }
+  if (sh.getMaxRows() < 31) sh.insertRowsAfter(sh.getMaxRows(), 31 - sh.getMaxRows());
+  const rows = sh.getMaxRows() - 1;
+  sh.getRange(2, ECOL.ON, rows, 1).insertCheckboxes();
+  sh.getRange(2, ECOL.FREQ, rows, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation().requireValueInList(EMAIL_FREQS, true).setAllowInvalid(false)
+      .setHelpText('DAILY — раз в день, WEEKLY — раз в 7 дней, EVERY_RUN — каждый прогон').build());
+  const widths = [50, 180, 320, 120, 260, 220, 300, 140];
+  widths.forEach((w, i) => sh.setColumnWidth(i + 1, w));
+  ss.setActiveSheet(sh);
+  toast_('Лист «' + EMAIL_SHEET + '» готов: укажите лист с данными и получателей, отметьте «Вкл».');
+}
+
+function sendTestEmail() {
+  MailApp.sendEmail(me_(), '✅ Коннектор: тест email-рассылки',
+    'Письма работают. Настройте получателей на листе «' + EMAIL_SHEET + '».\n\n' + SpreadsheetApp.getActive().getUrl());
+  SpreadsheetApp.getUi().alert('Тестовое письмо отправлено на ' + me_() + '. Проверьте почту (и папку «Спам»).');
+}
+
+/** Меню: отправить рассылку сейчас, не дожидаясь конца прогона. */
+function sendEmailsNow() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error('Сейчас идёт обновление — попробуйте через минуту.');
+  try {
+    RUN_DEADLINE = Date.now() + MAX_RUNTIME_MS;
+    RUN_ID = Utilities.getUuid();
+    sendEmails_(false);
+    flushErrors_();
+  } finally { lock.releaseLock(); }
+}
+
+/**
+ * CSV листа для Excel: BOM (кириллица), даты в DATE_FORMAT, кавычки по RFC 4180.
+ * Защита от CSV-инъекции: текст, начинающийся с = + - @, Excel не примет за формулу.
+ */
+function sheetCsv_(sh, tz) {
+  const vals = sh.getRange(1, 1, sh.getLastRow(), sh.getLastColumn()).getValues();
+  const d = CSV_DELIMITER;
+  const cell = v => {
+    let s;
+    if (Object.prototype.toString.call(v) === '[object Date]') s = Utilities.formatDate(v, tz, DATE_FORMAT.replace(/m/g, 'M'));
+    else if (typeof v === 'number') s = d === ';' ? String(v).replace('.', ',') : String(v);
+    else {
+      s = String(v === null || v === undefined ? '' : v);
+      if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+([.,]\d+)?$/.test(s)) s = "'" + s;   // CSV-инъекция
+    }
+    return s.indexOf(d) >= 0 || /["\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  return '﻿' + vals.map(r => r.map(cell).join(d)).join('\r\n');
+}
+
+/** Рассылки по листу «Рассылка». Ошибка одной строки не мешает остальным и не роняет прогон. */
+function sendEmails_(auto) {
+  const ss = SpreadsheetApp.getActive();
+  const sh = ss.getSheetByName(EMAIL_SHEET);
+  if (!sh || sh.getLastRow() < 2) return;
+  const me = me_();
+  const tz = ss.getSpreadsheetTimeZone();
+  const today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+  const runner = PropertiesService.getScriptProperties().getProperty('SHARED_RUNNER');
+  const rows = sh.getRange(2, 1, sh.getLastRow() - 1, EMAIL_HEADERS.length).getValues();
+  let sent = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i], r = i + 2;
+    if (row[ECOL.ON - 1] !== true) continue;
+    const owner = String(row[ECOL.OWNER - 1] || '').trim().toLowerCase();
+    if (owner ? owner !== me : (auto && runner && runner !== me)) continue;   // как rowIsMine_
+    const name = String(row[ECOL.SHEET - 1] || '').trim();
+    try {
+      if (RUN_DEADLINE && Date.now() > RUN_DEADLINE - 15 * 1000) {
+        sh.getRange(r, ECOL.STATUS).setValue('⏸ Не хватило времени — отправлю в следующий прогон');
+        continue;   // отметку не ставим — письмо уйдёт в следующий прогон
+      }
+      if (!name || name === CONFIG_SHEET || name === RATES_SHEET || name === EMAIL_SHEET) throw new Error('Укажите лист с данными (не служебный)');
+      const freq = String(row[ECOL.FREQ - 1] || 'DAILY').trim().toUpperCase();
+      if (EMAIL_FREQS.indexOf(freq) < 0) throw new Error('Частота: ' + EMAIL_FREQS.join(', '));
+      const to = uniq_(splitList_(row[ECOL.TO - 1]).map(x => x.toLowerCase()));
+      if (!to.length) throw new Error('Не заданы получатели');
+      if (to.some(x => !/^[^\s@;,]+@[^\s@;,]+\.[^\s@;,]+$/.test(x))) throw new Error('Неверный email получателя');
+      if (to.length > EMAIL_MAX_RECIPIENTS) throw new Error('Больше ' + EMAIL_MAX_RECIPIENTS + ' получателей — разделите рассылку');
+      // отметка «отправлено»: у общей рассылки — общая, у личной — у владельца; ключ — сама рассылка, а не номер строки
+      const store = owner ? runProps_() : PropertiesService.getScriptProperties();
+      const key = 'EMAIL_SENT_' + hash_([name, to.join(','), owner].join('|'));   // смена частоты не шлёт повторно
+      const last = store.getProperty(key) || '';
+      if (freq === 'DAILY' && last >= today) continue;
+      if (freq === 'WEEKLY' && last && Date.parse(today) - Date.parse(last) < 7 * 864e5) continue;
+      if (freq === 'EVERY_RUN' && store.getProperty(key + '_RUN') === RUN_ID) continue;
+      const data = ss.getSheetByName(name);
+      if (!data || data.getLastRow() < 1) throw new Error('Лист «' + name + '» не найден или пуст');
+      if (data.getLastRow() * data.getLastColumn() > EMAIL_MAX_CELLS) throw new Error('Лист слишком большой для письма — сделайте отдельный лист-сводку');
+      if (MailApp.getRemainingDailyQuota() < to.length) throw new Error('Квота MailApp на сегодня исчерпана (осталось ' + MailApp.getRemainingDailyQuota() + ')');
+      const csv = sheetCsv_(data, tz);
+      if (csv.length > EMAIL_MAX_CSV) throw new Error('CSV больше 5 МБ — сузьте лист или период');
+      const subject = String(row[ECOL.SUBJECT - 1] || '').trim() || ('📊 ' + name + ' — ' + showDate_(today));
+      MailApp.sendEmail({
+        to: to.join(','),
+        subject: subject,
+        body: 'Отчёт «' + name + '» (CSV во вложении, ' + (data.getLastRow() - 1) + ' строк).\nТаблица: ' + ss.getUrl() + '\n\nПисьмо отправлено коннектором автоматически.',
+        attachments: [Utilities.newBlob(csv, 'text/csv', name + '_' + showDate_(today) + '.csv')]
+      });
+      store.setProperty(key, today);
+      store.setProperty(key + '_RUN', RUN_ID);
+      sh.getRange(r, ECOL.STATUS, 1, 2).setValues([['✅ отправлено: ' + to.join(', '), new Date()]]);
+      sent++;
+    } catch (e) {
+      const msg = String(e && e.message || e).slice(0, 300);
+      sh.getRange(r, ECOL.STATUS).setValue('❌ ' + msg);
+      pushError_('📧 Рассылка, строка ' + r + ' [' + name + ']: ' + msg);
+    }
+  }
+  if (sent) toast_('📧 Рассылка: писем отправлено ' + sent);
+}
+
 // ===================== ВСПОМОГАТЕЛЬНОЕ =====================
 
 function getConfigSheet_() {
@@ -2282,7 +2429,7 @@ function errorText_(json, text) {
 function writeTable_(name, table, range, cfg) {
   checkTime_();
   const ss = SpreadsheetApp.getActive();
-  if (name === CONFIG_SHEET || name === RATES_SHEET) throw new Error('Нельзя писать данные в лист «' + name + '»');
+  if (name === CONFIG_SHEET || name === RATES_SHEET || name === EMAIL_SHEET) throw new Error('Нельзя писать данные в лист «' + name + '»');
   const sh = ss.getSheetByName(name) || ss.insertSheet(name);
   const tz = ss.getSpreadsheetTimeZone();
   const mode = (cfg && cfg.mode) || (table.replace ? 'replace' : '');   // источник-снимок (Airtable) — перезапись
