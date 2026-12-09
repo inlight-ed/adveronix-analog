@@ -65,6 +65,7 @@ function makeEnv(extraGlobals = {}) {
     getSpreadsheetTimeZone: () => 'UTC',
     getSheetByName: (n) => sheets[n] || null,
     insertSheet: (n) => (sheets[n] = new Sheet(n)),
+    setActiveSheet: () => {},
     getUrl: () => 'https://sheet.example/1'
   };
   const env = {
@@ -1339,6 +1340,99 @@ test('Google Ads: колонка segments.date — в формате дд-мм-�
   env.load('GoogleAds.js');
   env.run(`REPORTS.length = 0; REPORTS.push({sheet:'Ads', query:'SELECT segments.date, metrics.clicks FROM campaign WHERE {DATES}', days: 1}); main();`);
   assert.strictEqual(env.sheets.Ads.fmt[1], 'dd-mm-yyyy');
+});
+
+// ---------- v2.10: перевод в базовую валюту ----------
+function ratesSheet(env, rows) {
+  const sh = env.sheets['Курсы'] = new Sheet('Курсы');
+  sh.data = [['Дата', 'Валюта', 'За 1 USD']].concat(rows);
+  return sh;
+}
+
+test('Денежные колонки определяются по имени; доли, коэффициенты и ID — нет', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  ['spend', 'cpc', 'cpm', 'Cost', 'AvgCpc', 'totalRevenue', 'media_cost_advertiser_currency', 'mediaCost', 'cost_per_conversion',
+    'action_values:purchase', 'metrics.cost', 'revenue', 'ecpi', 'CostPerConversion'].forEach((h) => assert.ok(env.run(`isMoneyField_(${json(h)})`), h));
+  ['clicks', 'impressions', 'ctr', 'Ctr', 'purchase_roas', 'conversion_rate', 'campaign_id', 'actions:purchase', 'sessions', 'date'].forEach((h) =>
+    assert.ok(!env.run(`isMoneyField_(${json(h)})`), h));
+});
+
+test('Курс по дате строки: последний курс с датой ≤ дня, иначе курс без даты; ошибки и «#N/A» формулы', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  ratesSheet(env, [['', 'KZT', 500], [new Date(Date.UTC(2026, 9, 2)), 'kzt', 450], ['05-10-2026', 'KZT', '460,5'], ['', 'RUB', '#N/A'], ['', '', '']]);
+  const t = env.run(`convertCurrency_({headers:['date','campaign_name','spend','cpc','clicks','ctr'], rows:[
+    ['2026-10-01','A',1000,10,5,0.1], ['2026-10-03','B',900,9,5,0.1], ['2026-10-06','C',921,'',5,0.1]]},
+    {fx:{from:'KZT', rate:0, columns:[]}, to:'2026-10-06'})`);
+  assert.deepStrictEqual(JSON.parse(json(t.headers)), ['date', 'campaign_name', 'spend', 'cpc', 'clicks', 'ctr', 'fx_currency', 'fx_rate']);
+  assert.deepStrictEqual(JSON.parse(json(t.rows)), [
+    ['2026-10-01', 'A', 2, 0.02, 5, 0.1, 'KZT', 500],                       // до первого датированного курса — курс без даты
+    ['2026-10-03', 'B', 2, 0.02, 5, 0.1, 'KZT', 450],
+    ['2026-10-06', 'C', 2, '', 5, 0.1, 'KZT', 460.5]]);                     // запятая в курсе, пустая сумма не трогается
+  assert.throws(() => env.run(`convertCurrency_({headers:['date','spend'], rows:[['2026-10-01',1]]}, {fx:{from:'RUB', rate:0, columns:[]}, to:'2026-10-01'})`),
+    /Нет курса RUB → USD на 01-10-2026/);                                     // «#N/A» не считается курсом
+  // базовая валюта и fx_rate
+  const same = env.run(`convertCurrency_({headers:['spend'], rows:[[5]]}, {fx:{from:'USD', rate:0, columns:[]}, to:'2026-10-01'})`);
+  assert.deepStrictEqual(JSON.parse(json(same.rows)), [[5]]);
+  const fixed = env.run(`convertCurrency_({headers:['Cost','Clicks'], rows:[[940,3]]}, {fx:{from:'KZT', rate:470, columns:[]}, to:'2026-10-01'})`);
+  assert.deepStrictEqual(JSON.parse(json(fixed.rows)), [[2, 3, 'KZT', 470]]);
+  // fx_columns и отчёт без денежных колонок
+  const cols = env.run(`convertCurrency_({headers:['budget_left','x'], rows:[[940,940]]}, {fx:{from:'KZT', rate:470, columns:['x']}, to:'2026-10-01'})`);
+  assert.deepStrictEqual(JSON.parse(json(cols.rows)), [[940, 2, 'KZT', 470]]);
+  assert.throws(() => env.run(`convertCurrency_({headers:['a'], rows:[[1]]}, {fx:{from:'KZT', rate:470, columns:['b']}, to:'2026-10-01'})`), /в отчёте нет колонки «b»/);
+  const none = env.run(`convertCurrency_({headers:['clicks'], rows:[[1]]}, {fx:{from:'KZT', rate:470, columns:[]}, to:'2026-10-01'})`);
+  assert.ok(/нет денежных колонок/.test(none.warning));
+});
+
+test('fx_* — служебные параметры: не уходят в API, проверяются; без листа «Курсы» — подсказка', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const c = env.run(`parseRow_(['', 'APPSFLYER', 'id1', '', 'LAST_7_DAYS', '', '', '', 'fx_from=kzt; fx_columns=cost, revenue; currency=preferred'])`);
+  assert.deepStrictEqual(JSON.parse(json(c.extra)), { currency: 'preferred' });   // параметр AppsFlyer currency не путается с нашим
+  assert.deepStrictEqual(JSON.parse(json(c.fx)), { from: 'KZT', rate: 0, columns: ['cost', 'revenue'] });
+  assert.throws(() => env.run(`parseRow_(['', 'META', 'act_1', '', 'LAST_7_DAYS', '', '', '', 'fx_from=тенге'])`), /код валюты из 3 букв/);
+  assert.throws(() => env.run(`parseRow_(['', 'META', 'act_1', '', 'LAST_7_DAYS', '', '', '', 'fx_from=KZT; fx_rate=0'])`), /fx_rate=0/);
+  assert.throws(() => env.run(`parseRow_(['', 'META', 'act_1', '', 'LAST_7_DAYS', '', '', '', 'fx_rate=470'])`), /без fx_from/);
+  assert.throws(() => env.run(`convertCurrency_({headers:['spend'], rows:[[1]]}, {fx:{from:'KZT', rate:0, columns:[]}, to:'2026-10-01'})`), /Нет листа «Курсы»/);
+  assert.throws(() => env.run(`writeTable_('Курсы', {headers:['a'], rows:[[1]]}, {from:'x',to:'y'}, {mode:''})`), /Нельзя писать данные в лист «Курсы»/);
+});
+
+test('Прогон: суммы GA4 в тенге переводятся в USD, колонки fx_currency/fx_rate на листе; меню создаёт лист курсов', () => {
+  const { env, cfg } = ga4Env();
+  env.run('setupRatesSheet()');
+  const rs = env.sheets['Курсы'];
+  assert.deepStrictEqual(rs.data[0].slice(0, 3), ['Дата', 'Валюта', 'За 1 USD']);
+  assert.ok(/fx_from=KZT/.test(rs.data[0][4]));                              // подсказка рядом с таблицей
+  assert.strictEqual(rs.data[1][2], '=GOOGLEFINANCE("CURRENCY:USDKZT")');
+  rs.data[1][2] = 500; rs.data[2][2] = 90;                                    // так Sheets отдаёт вычисленную формулу
+  env.AnalyticsData.Properties.runReport = (req) => ({ rows: [{ dimensionValues: [{ value: req.dateRanges[0].endDate.replace(/-/g, '') }], metricValues: [{ value: '7' }, { value: '25000' }] }], rowCount: 1 });
+  cfg.data[1] = [true, 'GA4', '1', 'GA4', 'YESTERDAY', '', 'date', 'sessions,totalRevenue', 'fx_from=KZT', '', '', ''];
+  env.run('refreshAll()');
+  const sh = env.sheets.GA4;
+  assert.ok(/^✅ OK/.test(cfg.data[1][9]), cfg.data[1][9]);
+  assert.deepStrictEqual(sh.data[0], ['date', 'sessions', 'totalRevenue', 'fx_currency', 'fx_rate']);
+  assert.deepStrictEqual(sh.data[1].slice(1), [7, 50, 'KZT', 500]);         // сессии как есть, выручка 25000 ₸ → 50 $
+});
+
+test('Google Ads: BASE_CURRENCY — валюта кабинета сама, курс по дате, суммы переведены, клики нет', () => {
+  const env = makeEnv();
+  env.SpreadsheetApp.openByUrl = () => env.SpreadsheetApp.getActive(); env.Logger = { log() {} };
+  ratesSheet(env, [['', 'KZT', 500], ['03-10-2026', 'KZT', 400]]);
+  let cur = 'KZT';
+  env.AdsApp = {
+    currentAccount: () => ({ getCurrencyCode: () => cur }),
+    search: () => {
+      const rows = ['2026-10-02', '2026-10-03'].map((d) => ({ segments: { date: d }, metrics: { clicks: '10', costMicros: '2000000000', conversionsValue: 4000 } }));
+      let i = 0; return { hasNext: () => i < rows.length, next: () => rows[i++] };
+    }
+  };
+  const src = fs.readFileSync(path.join(ROOT, 'GoogleAds.js'), 'utf8').replace("const BASE_CURRENCY = '';", "const BASE_CURRENCY = 'USD';");
+  vm.runInContext(src, vm.createContext(env));
+  vm.runInContext(`REPORTS.length = 0; REPORTS.push({sheet:'Ads', query:'SELECT segments.date, metrics.clicks, metrics.cost_micros, metrics.conversions_value FROM campaign'}); main();`, env);
+  const sh = env.sheets.Ads;
+  assert.deepStrictEqual(sh.data[0], ['segments.date', 'metrics.clicks', 'metrics.cost', 'metrics.conversions_value', 'fx_currency', 'fx_rate']);
+  assert.deepStrictEqual(sh.data.slice(1).map((r) => r.slice(1)), [[10, 4, 8, 'KZT', 500], [10, 5, 10, 'KZT', 400]]);
+  cur = 'USD';                                                               // кабинет в USD — курс 1
+  vm.runInContext(`RATES_CACHE = null; main();`, env);
+  assert.deepStrictEqual(sh.data[1].slice(1), [10, 2000, 4000, 'USD', 1]);
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

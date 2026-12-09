@@ -11,12 +11,15 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.9';
+const VERSION = '2.10';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
 // Для отдельной строки можно задать date_format=yyyy-mm-dd в «Доп. параметрах».
 const DATE_FORMAT = 'dd-mm-yyyy';
+// Базовая валюта: суммы строк с fx_from=… переводятся в неё по листу «Курсы» (или fx_rate=…).
+const BASE_CURRENCY = 'USD';
+const RATES_SHEET = 'Курсы';
 const META_API_VERSION = 'v26.0';
 const TIKTOK_API = 'https://business-api.tiktok.com/open_api/v1.3';
 const YANDEX_DIRECT_REPORTS_URL = 'https://api.direct.yandex.com/json/v5/reports';
@@ -105,6 +108,7 @@ function onOpen() {
       .addItem('Статус подключений', 'oauthShowStatus')
       .addItem('Отключить…', 'oauthDisconnect'))
     .addItem('Настроить подключение к базе (JDBC)', 'setupJdbcProfile')
+    .addItem('Курсы валют (перевод в ' + BASE_CURRENCY + ')', 'setupRatesSheet')
     .addItem('Настроить Telegram-алерты', 'setupTelegramAlerts')
     .addSeparator()
     .addItem('Включить ежедневное обновление', 'enableDailyTrigger')
@@ -421,7 +425,7 @@ function runRow_(sh, r, row, manual) {
   try {
     const cfg = parseRow_(row);
     if (sheetUsers_(sh, cfg.sheet) > 1) cfg.sharedKey = cfg.account ? cfg.source + ':' + cfg.account : cfg.source;
-    const table = cfg.connector(cfg);
+    const table = convertCurrency_(cfg.connector(cfg), cfg);   // суммы → BASE_CURRENCY, если задан fx_from
     const written = writeTable_(cfg.sheet, table, { from: cfg.from, to: cfg.to }, cfg);
     const note = written === 'EMPTY' ? ' (данных нет — лист не менялся)' : '';
     sh.getRange(r, COL.STATUS, 1, 3).setValues([[(table.warning ? '⚠ ' + table.warning + '  ' : '✅ OK  ') +
@@ -478,6 +482,15 @@ function parseRow_(row) {
   const extra = parseExtra_(row[COL.EXTRA - 1]);
   const mode = String(extra.mode || '').toLowerCase();
   delete extra.mode;   // служебный параметр (upsert / replace), в API не передаётся
+  // перевод валюты (служебные, в API не передаются): fx_from=KZT, fx_rate=470, fx_columns=spend,cpc
+  const fx = { from: String(extra.fx_from || '').trim().toUpperCase(), rate: 0, columns: splitList_(extra.fx_columns) };
+  if (fx.from && !/^[A-Z]{3}$/.test(fx.from)) throw new Error('fx_from=' + extra.fx_from + ': код валюты из 3 букв, например KZT');
+  if (extra.fx_rate !== undefined) {
+    fx.rate = Number(String(extra.fx_rate).replace(',', '.'));
+    if (!(fx.rate > 0)) throw new Error('fx_rate=' + extra.fx_rate + ': сколько единиц валюты за 1 ' + BASE_CURRENCY + ', например 470');
+    if (!fx.from) throw new Error('fx_rate задан без fx_from — укажите валюту кабинета, например fx_from=KZT');
+  }
+  delete extra.fx_from; delete extra.fx_rate; delete extra.fx_columns;
   const dateFormat = extra.date_format || '';
   delete extra.date_format;   // служебный: формат дат на листе, в API не передаётся
   if (dateFormat && !/^[dmy]+([-.\/ ][dmy]+)*$/i.test(dateFormat)) throw new Error('date_format=' + dateFormat + ': например dd-mm-yyyy или yyyy-mm-dd');
@@ -491,6 +504,7 @@ function parseRow_(row) {
     to: period.to,
     period: (typeof rawPeriod === 'string' && rawPeriod.trim() ? rawPeriod.trim() : 'LAST_30_DAYS').toUpperCase().replace(/\s+/g, ''),
     dateFormat: dateFormat,
+    fx: fx,
     level: String(row[COL.LEVEL - 1] || '').trim(),
     dims: splitList_(row[COL.DIMS - 1]),
     metrics: SQL_SOURCES[source] ? [] : splitList_(row[COL.METRICS - 1]),
@@ -1508,6 +1522,118 @@ function cm360_(c) {
   return reportRows_(all[at + 1], all.slice(at + 2));
 }
 
+// ===================== ВАЛЮТА: перевод в базовую (BASE_CURRENCY) =====================
+// Курсы задаёт пользователь на листе «Курсы»: Дата | Валюта | За 1 USD (например 470 для KZT).
+// Строки с датой — исторические курсы (для строки отчёта берётся последний курс на её дату);
+// строка без даты — один курс для всех дат. Курс можно вписать руками или формулой (GOOGLEFINANCE и т.п.).
+// В строке настроек: fx_from=KZT (валюта кабинета), fx_rate=470 (свой курс вместо листа), fx_columns=spend,cpc.
+
+let FX_RATES = null;   // курсы с листа, читаются один раз за запуск
+
+function setupRatesSheet() {
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(RATES_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(RATES_SHEET);
+    sh.getRange(1, 1, 1, 3).setValues([['Дата', 'Валюта', 'За 1 ' + BASE_CURRENCY]])
+      .setFontWeight('bold').setBackground('#1f2937').setFontColor('#ffffff');
+    sh.getRange(2, 1, 2, 3).setValues([
+      ['', 'KZT', '=GOOGLEFINANCE("CURRENCY:' + BASE_CURRENCY + 'KZT")'],
+      ['', 'RUB', '=GOOGLEFINANCE("CURRENCY:' + BASE_CURRENCY + 'RUB")']]);
+    sh.getRange(2, 1, sh.getMaxRows() - 1, 1).setNumberFormat(DATE_FORMAT);
+    sh.setFrozenRows(1);
+    sh.getRange(1, 5).setValue('Пустая дата — курс для всех дат. С датой — курс с этого дня (до следующей даты). ' +
+      'Курс — сколько единиц валюты за 1 ' + BASE_CURRENCY + '. В строке «Отчётов»: fx_from=KZT.');
+  }
+  ss.setActiveSheet(sh);
+  toast_('Лист «' + RATES_SHEET + '»: курсы к ' + BASE_CURRENCY + '. Строки «Отчётов» с fx_from=… будут переведены в ' + BASE_CURRENCY + '.');
+}
+
+function loadRates_() {
+  if (FX_RATES) return FX_RATES;
+  const sh = SpreadsheetApp.getActive().getSheetByName(RATES_SHEET);
+  if (!sh) throw new Error('Нет листа «' + RATES_SHEET + '» с курсами. Меню «📊 Коннектор» → «Курсы валют» или fx_rate=… в «Доп. параметрах».');
+  const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
+  const last = sh.getLastRow();
+  const vals = last >= 2 ? sh.getRange(2, 1, last - 1, 3).getValues() : [];
+  FX_RATES = {};
+  vals.forEach(r => {
+    const cur = String(r[1] || '').trim().toUpperCase();
+    const rate = typeof r[2] === 'number' ? r[2] : Number(String(r[2]).replace(',', '.'));
+    if (!/^[A-Z]{3}$/.test(cur) || !(rate > 0)) return;   // пустые строки, «#N/A» от формулы и т.п.
+    let date = '';
+    if (Object.prototype.toString.call(r[0]) === '[object Date]') date = Utilities.formatDate(r[0], tz, 'yyyy-MM-dd');
+    else if (String(r[0]).trim()) date = parseUserDate_(r[0]);
+    (FX_RATES[cur] = FX_RATES[cur] || []).push({ date: date, rate: rate });
+  });
+  Object.keys(FX_RATES).forEach(c => FX_RATES[c].sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  return FX_RATES;
+}
+
+/** Курс валюты на дату: последний курс с датой ≤ дня, иначе курс без даты. */
+function rateFor_(cur, day) {
+  const list = loadRates_()[cur] || [];
+  let best = null, undated = null;
+  list.forEach(x => { if (!x.date) undated = x; else if (x.date <= day) best = x; });
+  const hit = best || undated;
+  if (!hit) {
+    throw new Error('Нет курса ' + cur + ' → ' + BASE_CURRENCY + ' на ' + showDate_(day) +
+      ': добавьте строку на лист «' + RATES_SHEET + '» (дату можно оставить пустой) или fx_rate=… в «Доп. параметрах»');
+  }
+  return hit.rate;
+}
+
+/** Денежная колонка: расходы, выручка, цена за действие. Доли и коэффициенты (CTR, ROAS) — нет. */
+function isMoneyField_(h) {
+  const words = String(h).replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (isIdField_(h) || words.some(w => /^(roas|rate|ratio|ctr|share|percent|percentage)$/.test(w))) return false;
+  return words.some(w => /^(spend|cost|costs|revenue|revenues|cpc|cpm|cpa|cpv|cpi|cpe|cpp|ecpa|ecpi|ecpm|ecpc|budget|value|values)$/.test(w));
+}
+
+/** Перевод денежных колонок таблицы в BASE_CURRENCY; добавляет колонки fx_currency и fx_rate. */
+function convertCurrency_(table, c) {
+  const fx = c.fx || {};
+  if (!fx.from || fx.from === BASE_CURRENCY || !table.rows.length) return table;
+  const headers = table.headers.slice();
+  let money;
+  if (fx.columns.length) {
+    money = fx.columns.map(name => {
+      const i = headers.indexOf(name);
+      if (i < 0) throw new Error('fx_columns: в отчёте нет колонки «' + name + '». Есть: ' + headers.join(', '));
+      return i;
+    });
+  } else {
+    money = headers.map((h, i) => isMoneyField_(h) ? i : -1).filter(i => i >= 0);
+  }
+  if (!money.length) {
+    table.warning = table.warning || 'fx_from=' + fx.from + ': в отчёте нет денежных колонок — укажите их в fx_columns=…';
+    return table;
+  }
+  const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
+  const di = headers.findIndex(h => DATE_HEADER.test(String(h)));
+  const dayOf = row => {
+    const v = di >= 0 ? row[di] : '';
+    if (Object.prototype.toString.call(v) === '[object Date]') return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+    const s = String(v || '').slice(0, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : c.to;   // без даты в строке — курс на конец периода
+  };
+  let ci = headers.indexOf('fx_currency'), ri = headers.indexOf('fx_rate');
+  if (ci < 0) { headers.push('fx_currency'); ci = headers.length - 1; }
+  if (ri < 0) { headers.push('fx_rate'); ri = headers.length - 1; }
+  const rows = table.rows.map(r => {
+    const out = r.slice();
+    while (out.length < headers.length) out.push('');
+    const rate = fx.rate || rateFor_(fx.from, dayOf(r));
+    money.forEach(i => {
+      const v = typeof out[i] === 'number' ? out[i] : (String(out[i]).trim() === '' ? NaN : Number(out[i]));
+      if (isFinite(v)) out[i] = Math.round(v / rate * 1e6) / 1e6;
+    });
+    out[ci] = fx.from; out[ri] = rate;
+    return out;
+  });
+  return Object.assign({}, table, { headers: headers, rows: rows });
+}
+
 // ===================== АВТООБНОВЛЕНИЕ =====================
 
 function enableDailyTrigger() {
@@ -1844,7 +1970,7 @@ function errorText_(json, text) {
 function writeTable_(name, table, range, cfg) {
   checkTime_();
   const ss = SpreadsheetApp.getActive();
-  if (name === CONFIG_SHEET) throw new Error('Нельзя писать данные в лист настроек');
+  if (name === CONFIG_SHEET || name === RATES_SHEET) throw new Error('Нельзя писать данные в лист «' + name + '»');
   const sh = ss.getSheetByName(name) || ss.insertSheet(name);
   const tz = ss.getSpreadsheetTimeZone();
   const mode = (cfg && cfg.mode) || (table.replace ? 'replace' : '');   // источник-снимок (Airtable) — перезапись

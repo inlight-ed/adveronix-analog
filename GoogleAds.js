@@ -1,5 +1,5 @@
 /**
- * Выгрузка Google Ads в Google Таблицу — бесплатно, через встроенные «Скрипты Google Ads». v2.9
+ * Выгрузка Google Ads в Google Таблицу — бесплатно, через встроенные «Скрипты Google Ads». v2.10
  * История накапливается: в запросе вместо периода пишите {DATES}, а `days` задаёт, сколько последних дней
  * перезагружать при каждом запуске; остальная история на листе сохраняется.
  * Запрос без {DATES} работает как раньше (полная перезапись).
@@ -9,11 +9,15 @@
  * Для очень большого MCC замените последовательный select на AdsManagerApp.executeInParallel.
  */
 
-const VERSION = '2.9';
+const VERSION = '2.10';
 
 // ===== НАСТРОЙКИ =====
 const SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/ВАШ_ID_ТАБЛИЦЫ/edit';
 const DATE_FORMAT = 'dd-mm-yyyy';   // как показывать даты на листе (значения остаются датами)
+// Перевод сумм в базовую валюту (необязательно): например 'USD'. Валюта кабинета определяется сама,
+// курсы — с листа «Курсы» той же таблицы (Дата | Валюта | За 1 USD; пустая дата — курс для всех дат).
+const BASE_CURRENCY = '';
+const RATES_SHEET = 'Курсы';
 const ACCOUNT_IDS = [];   // для MCC: ['123-456-7890', '987-654-3210']; для обычного — пусто
 
 // Оповещения об ошибках (необязательно). При ошибке запуск в Google Ads также помечается как неудачный.
@@ -62,18 +66,19 @@ function main() {
       const fields = parseSelect_(query);
       const headers = (multi ? ['account'] : []).concat(fields.map(function (f) {
         return f.replace(/_micros$/, '');
-      }));
+      }), BASE_CURRENCY ? ['fx_currency', 'fx_rate'] : []);
       const rows = [];
+      const fxDay = range ? range.to : dateRange_(ss, 1).to;   // для отчёта без segments.date — курс на вчера
 
       if (multi) {
         const it = AdsManagerApp.accounts().withIds(ACCOUNT_IDS).get();
         while (it.hasNext()) {
           const acc = it.next();
           AdsManagerApp.select(acc);
-          collect_(query, fields, rows, acc.getName() + ' (' + acc.getCustomerId() + ')');
+          collect_(query, fields, rows, acc.getName() + ' (' + acc.getCustomerId() + ')', fx_(ss, function () { return acc.getCurrencyCode(); }, fxDay));
         }
       } else {
-        collect_(query, fields, rows, null);
+        collect_(query, fields, rows, null, fx_(ss, function () { return AdsApp.currentAccount().getCurrencyCode(); }, fxDay));
       }
 
       const res = write_(ss, rep.sheet, headers, rows, range);
@@ -132,8 +137,57 @@ function isText_(f) {
   return /(^|[._])(name|search_term|text|query|keyword|url|final_urls)$/.test(f);
 }
 
-function collect_(query, fields, rows, accountName) {
+/** Денежное поле Google Ads: суммы в микро-единицах, средние цены и ценность конверсий. */
+function isMoney_(f) {
+  return /micros$/.test(f) || MONEY_IN_MICROS.indexOf(f) >= 0 || /^metrics\.[a-z_]*value[a-z_]*$/.test(f);
+}
+
+/** null — перевод выключен; иначе { cur, rate(day) } для валюты кабинета (getCur спрашивается, только если перевод включён). */
+function fx_(ss, getCur, fxDay) {
+  if (!BASE_CURRENCY) return null;
+  const cur = String(getCur() || '').toUpperCase();
+  if (cur === BASE_CURRENCY) return { cur: cur, fxDay: fxDay, rate: function () { return 1; } };
+  const rates = loadRates_(ss);
+  return {
+    cur: cur, fxDay: fxDay,
+    rate: function (day) {
+      let best = null, undated = null;
+      (rates[cur] || []).forEach(function (x) { if (!x.date) undated = x; else if (x.date <= day) best = x; });
+      const hit = best || undated;
+      if (!hit) throw new Error('Нет курса ' + cur + ' → ' + BASE_CURRENCY + ' на ' + day + ' на листе «' + RATES_SHEET + '»');
+      return hit.rate;
+    }
+  };
+}
+
+let RATES_CACHE = null;
+function loadRates_(ss) {
+  if (RATES_CACHE) return RATES_CACHE;
+  const sh = ss.getSheetByName(RATES_SHEET);
+  if (!sh) throw new Error('Нет листа «' + RATES_SHEET + '» с курсами (Дата | Валюта | За 1 ' + BASE_CURRENCY + ')');
+  const tz = ss.getSpreadsheetTimeZone();
+  const last = sh.getLastRow();
+  const vals = last >= 2 ? sh.getRange(2, 1, last - 1, 3).getValues() : [];
+  RATES_CACHE = {};
+  vals.forEach(function (r) {
+    const cur = String(r[1] || '').trim().toUpperCase();
+    const rate = typeof r[2] === 'number' ? r[2] : Number(String(r[2]).replace(',', '.'));
+    if (!/^[A-Z]{3}$/.test(cur) || !(rate > 0)) return;
+    let date = '';
+    if (Object.prototype.toString.call(r[0]) === '[object Date]') date = Utilities.formatDate(r[0], tz, 'yyyy-MM-dd');
+    else if (String(r[0]).trim()) {
+      const m = String(r[0]).trim().match(/^(\d{1,2})[-.\/](\d{1,2})[-.\/](\d{4})$/);
+      date = m ? m[3] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2) : String(r[0]).trim().slice(0, 10);
+    }
+    (RATES_CACHE[cur] = RATES_CACHE[cur] || []).push({ date: date, rate: rate });
+  });
+  Object.keys(RATES_CACHE).forEach(function (c) { RATES_CACHE[c].sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; }); });
+  return RATES_CACHE;
+}
+
+function collect_(query, fields, rows, accountName, fx) {
   const it = AdsApp.search(query);
+  const di = fields.indexOf('segments.date');
   while (it.hasNext()) {
     const r = it.next();
     const vals = fields.map(function (f) {
@@ -144,6 +198,13 @@ function collect_(query, fields, rows, accountName) {
       if (!isId_(f) && !isText_(f) && typeof v === 'string' && v.length < 16 && /^-?\d+(\.\d+)?$/.test(v)) return Number(v);
       return v;
     });
+    if (fx) {   // перевод сумм в BASE_CURRENCY по курсу на дату строки
+      const rate = fx.rate(di >= 0 && vals[di] ? String(vals[di]) : fx.fxDay);
+      fields.forEach(function (f, i) {
+        if (isMoney_(f) && typeof vals[i] === 'number') vals[i] = Math.round(vals[i] / rate * 1e6) / 1e6;
+      });
+      vals.push(fx.cur, rate);
+    }
     rows.push(accountName !== null ? [accountName].concat(vals) : vals);
   }
 }
