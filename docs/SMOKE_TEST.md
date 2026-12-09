@@ -38,24 +38,24 @@
 
 ## Последняя живая проверка
 
-Заполняйте после каждой проверки: дата, версия, кто проверял (инициалы), результат. Пустая дата — коннектор вживую не проверялся, работает по документации площадки и автотестам.
+Заполняйте после каждой проверки: дата, версия, кто проверял (инициалы), результат. Пустая дата — коннектор не проверялся. Отметка «По документации» — код сверен с официальной документацией площадки, но вживую на кабинете не запускался.
 
 | Коннектор | Дата | Версия | Кто | Результат / заметки |
 |---|---|---|---|---|
-| META | | | | |
-| TIKTOK | | | | |
-| GA4 | | | | |
-| GSC | | | | |
-| YANDEX_DIRECT | | | | |
-| YANDEX_METRIKA | | | | |
-| APPSFLYER | | | | |
-| ADJUST | | | | |
-| CALLRAIL | | | | |
-| AIRTABLE | | | | |
-| TYPEFORM | | | | |
-| SA360 | | | | |
-| BIGQUERY | | | | |
-| JDBC | | | | |
-| DV360 | | | | |
-| CM360 | | | | |
+| META | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): Graph/Marketing API v26.0 поддерживается; лимит данных Insights → с v2.20 дневная разбивка по 30 дней |
+| TIKTOK | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): v1.3, куски ≤ 30 дней, page_size 1000 |
+| GA4 | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): Data API v1beta, keyEvents, limit/offset |
+| GSC | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): webmasters/v3, rowLimit 25000, startRow |
+| YANDEX_DIRECT | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): API v5 Reports, офлайн-отчёт 201/202 |
+| YANDEX_METRIKA | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): stat/v1/data, limit 100000, offset |
+| APPSFLYER | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): agg-data/export/app/{app}/{report}/v5 |
+| ADJUST | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): reports-service/report, date_period, app_token__in |
+| CALLRAIL | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): v3 calls.json, per_page 250, offset-пагинация (CallRail рекомендует relative — после заморозки) |
+| AIRTABLE | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): v0, pageSize 100, offset, fields[] |
+| TYPEFORM | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): responses, page_size 1000, before; только US-адрес API |
+| SA360 | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): v0 searchAds360:search, pageToken |
+| BIGQUERY | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): Jobs.query, dry run, maximumBytesBilled |
+| JDBC | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): Jdbc Apps Script, read-only, setQueryTimeout |
+| DV360 | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): Bid Manager API v2 — последняя версия; метрики по умолчанию действуют |
+| CM360 | 09-12-2026 | 2.20 | Claude (сверка) | По документации (Э1c): dfareporting v5 (v4 снята) |
 | GoogleAds.js | | | | |
