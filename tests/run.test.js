@@ -19,14 +19,29 @@ class Sheet {
   insertRowsAfter(_, n) { this.maxR += n; } insertColumnsAfter(_, n) { this.maxC += n; }
   setFrozenRows() {}
   setColumnWidth() {}
+  getName() { return this.name; }
+  hideSheet() { this.hidden = true; }
+  clear() { this.data = []; this.fmt = {}; }
   getProtections() { return this.protections; }
   protect() { const p = { setDescription() { return p; }, setWarningOnly() { return p; } }; this.protections.push(p); return p; }
   getRange(r, c, nr = 1, nc = 1) {
     const sh = this;
     let self;
     const rg = {
+      _ref: { sh, r, c, nr, nc },
+      // копирование значений и форматов (как Range.copyTo): в фейке формат хранится по колонкам
+      copyTo(dst) {
+        const d = dst._ref;
+        for (let i = 0; i < nr; i++) {
+          const row = (d.sh.data[d.r - 1 + i] = d.sh.data[d.r - 1 + i] || []);
+          for (let j = 0; j < nc; j++) { const v = sh._cell(r + i, c + j); row[d.c - 1 + j] = v === undefined ? '' : v; }
+        }
+        for (let j = 0; j < nc; j++) if (sh.fmt[c + j] !== undefined) d.sh.fmt[d.c + j] = sh.fmt[c + j];
+        return self;
+      },
       getValues() { const out = []; for (let i = 0; i < nr; i++) { const row = []; for (let j = 0; j < nc; j++) { const v = sh._cell(r + i, c + j); row.push(v === undefined ? '' : v); } out.push(row); } return out; },
       setValues(vals) {
+        if (sh.failAt && sh.failAt('set', r)) throw new Error('Сбой Sheets (тест)');   // внедрённый сбой записи
         (sh.writes = sh.writes || []).push([r, vals.length]);   // журнал записей: с какой строки и сколько
         vals.forEach((row, i) => {
           const t = (sh.data[r - 1 + i] = sh.data[r - 1 + i] || []);
@@ -42,7 +57,8 @@ class Sheet {
         return self;
       },
       setValue(v) { return rg.setValues(Array.from({ length: nr }, () => Array(nc).fill(v))); },
-      clearContent() { for (let i = 0; i < nr; i++) for (let j = 0; j < nc; j++) if (sh.data[r - 1 + i]) sh.data[r - 1 + i][c - 1 + j] = ''; return self; },
+      clearContent() {
+        if (sh.failAt && sh.failAt('clear', r)) throw new Error('Сбой Sheets (тест)'); for (let i = 0; i < nr; i++) for (let j = 0; j < nc; j++) if (sh.data[r - 1 + i]) sh.data[r - 1 + i][c - 1 + j] = ''; return self; },
       setNumberFormat(f) { for (let j = 0; j < nc; j++) sh.fmt[c + j] = f; return self; }
     };
     const proxy = new Proxy(rg, { get: (t, k) => (k in t ? t[k] : () => proxy) });
@@ -126,6 +142,9 @@ function makeEnv(extraGlobals = {}) {
             return { getResponseCode: () => res.code || 200, getContentText: () => (typeof res.body === 'string' ? res.body : json(res.body)), getHeaders: () => res.headers || {} };
           }
         }
+        // списки «уже созданных» запросов DV360 и отчётов CM360 — по умолчанию пустые (тест может задать свои)
+        if (/doubleclickbidmanager\.googleapis\.com\/v2\/queries\?/.test(url)) return { getResponseCode: () => 200, getContentText: () => '{}', getHeaders: () => ({}) };
+        if (/dfareporting\/v5\/userprofiles\/\d+\/reports\?scope=MINE/.test(url)) return { getResponseCode: () => 200, getContentText: () => '{"items":[]}', getHeaders: () => ({}) };
         throw new Error('нет маршрута для ' + url);
       }
     },
@@ -1818,6 +1837,113 @@ test('Сравнение пересчитывается в конце прого
   env.run('refreshAll()');
   assert.strictEqual(order.length, 1);
   assert.ok(order[0].startsWith('mail:A;150;100;50;50'), order[0]);
+});
+
+// ---------- v2.16: надёжная запись (A-03) и создание отчётов без дублей (A-04) ----------
+const snap = (sh) => JSON.stringify(sh.data.slice(0, sh.getLastRow()).map((r) => r.slice(0, sh.getLastColumn()).map((v) => (isDate(v) ? ymd(v) : v))));
+
+test('Запись: сбой на любом шаге (заголовок, данные, хвост) — лист сразу возвращается к исходному', () => {
+  const rows = (from, to, v) => dayRows(from, to, 1).map((r) => [r[0], 'c', v]);
+  const steps = [['set', (r) => r === 1], ['set', (r) => r > 1], ['clear', () => true]];
+  steps.forEach(([op, when]) => {
+    const env = makeEnv(); env.load('Code.gs');
+    env.run(`writeTable_('H', {headers:['date','campaign_name','x'], rows:${json(rows('2026-10-01', '2026-10-10', 1))}}, {from:'2026-10-01',to:'2026-10-10'}, {mode:''})`);
+    const sh = env.sheets.H, before = snap(sh);
+    let failed = false;                                                        // сбой однократный, как обычно у Sheets
+    sh.failAt = (o, r) => { if (!failed && o === op && when(r)) { failed = true; return true; } return false; };
+    // replace короче истории — есть хвост для очистки
+    assert.throws(() => env.run(`writeTable_('H', {headers:['date','campaign_name','x','y'], rows:${json(rows('2026-10-09', '2026-10-11', 2).map((r) => r.concat(5)))}}, {from:'2026-10-09',to:'2026-10-11'}, {mode:'replace'})`), /Сбой Sheets/, op);
+    assert.strictEqual(snap(sh), before, op);                                  // лист как до записи
+    assert.ok(!Object.keys(env.props.script).some((k) => k.startsWith('WRITEJ_')));
+    sh.failAt = null;                                                          // следующая попытка проходит
+    env.run(`writeTable_('H', {headers:['date','campaign_name','x'], rows:${json(rows('2026-10-09', '2026-10-11', 2))}}, {from:'2026-10-09',to:'2026-10-11'}, {mode:''})`);
+    assert.strictEqual(sh.getLastRow(), 12);
+  });
+  // Sheets сбоит и при восстановлении — отметка остаётся, лист вернётся при следующей записи
+  const env = makeEnv(); env.load('Code.gs');
+  env.run(`writeTable_('H', {headers:['date','x'], rows:[['2026-10-01',1],['2026-10-02',1]]}, {from:'2026-10-01',to:'2026-10-02'}, {mode:''})`);
+  const sh = env.sheets.H, before = snap(sh);
+  sh.failAt = (o) => o === 'clear';
+  assert.throws(() => env.run(`writeTable_('H', {headers:['date','x'], rows:[['2026-10-02',9]]}, {from:'2026-10-02',to:'2026-10-02'}, {mode:'replace'})`), /Сбой Sheets/);
+  assert.ok(Object.keys(env.props.script).some((k) => k.startsWith('WRITEJ_')));
+  sh.failAt = null;
+  env.run(`restoreWrite_(SpreadsheetApp.getActive().getSheetByName('H'))`);
+  assert.strictEqual(snap(sh), before);
+});
+
+test('Запись: Google оборвал выполнение посреди записи — без восстановления история получила бы дубли; с журналом их нет', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const rows = (from, to, v) => dayRows(from, to, 1).map((r) => [r[0], v]);
+  env.run(`writeTable_('H', {headers:['date','x'], rows:${json(rows('2026-10-01', '2026-10-10', 1))}}, {from:'2026-10-01',to:'2026-10-10'}, {mode:''})`);
+  const sh = env.sheets.H, before = snap(sh);
+  // обрыв: исключение без шанса восстановиться (как остановка выполнения Google)
+  env.run('var __restore = restoreWrite_; restoreWrite_ = function () { return false; };');
+  sh.failAt = (o, r) => o === 'set' && r > 1;
+  assert.throws(() => env.run(`writeTable_('H', {headers:['date','x'], rows:${json(rows('2026-09-25', '2026-10-02', 2))}}, {from:'2026-09-25',to:'2026-10-02'}, {mode:''})`), /Сбой Sheets/);
+  sh.failAt = null;
+  env.run('restoreWrite_ = __restore;');
+  assert.ok(Object.keys(env.props.script).some((k) => k.startsWith('WRITEJ_')));   // отметка о незавершённой записи осталась
+  // следующий прогон начинается с восстановления оборванных листов
+  const cfg = env.sheets['Отчёты'] = new Sheet('Отчёты'); cfg.data[0] = ['Вкл'];
+  env.run('refreshAll()');
+  assert.strictEqual(snap(sh), before);
+  assert.ok(!Object.keys(env.props.script).some((k) => k.startsWith('WRITEJ_')));
+  env.run(`writeTable_('H', {headers:['date','x'], rows:${json(rows('2026-10-09', '2026-10-11', 3))}}, {from:'2026-10-09',to:'2026-10-11'}, {mode:''})`);
+  const dates = sh.data.slice(1, sh.getLastRow()).map((r) => ymd(r[0]));
+  assert.strictEqual(dates.length, new Set(dates).size);                     // ни одной даты дважды
+  assert.strictEqual(dates.length, 11);
+  assert.strictEqual(env.sheets['⟲ копия H'].hidden, true);                  // копия — скрытый лист
+});
+
+test('fetchJson_: создание (once) не повторяет 5xx, но повторяет 429; обычные запросы повторяют 5xx', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.Utilities.sleep = () => {};
+  let n = 0, code = 503;
+  env.routes.push({ match: (u) => u.includes('api.example'), reply: () => { n++; return n === 1 ? { code, body: { error: 'x' } } : { body: { ok: 1 } }; } });
+  assert.throws(() => env.run(`fetchJson_('https://api.example/create', {method:'post', once:true})`), /HTTP 503/);
+  assert.strictEqual(n, 1);
+  n = 0; code = 429;
+  assert.strictEqual(env.run(`fetchJson_('https://api.example/create', {method:'post', once:true}).ok`), 1);
+  assert.strictEqual(n, 2);
+  n = 0; code = 503;
+  assert.strictEqual(env.run(`fetchJson_('https://api.example/list')`).ok, 1);
+  assert.ok(!('once' in env.fetchLog[env.fetchLog.length - 1].opts));       // служебный флаг не уходит в UrlFetchApp
+  assert.ok(env.run(`isAmbiguous_(new Error('HTTP 503: x'))`) && env.run(`isAmbiguous_(new Error('Timeout'))`));
+  assert.ok(!env.run(`isAmbiguous_(new Error('HTTP 400: bad'))`) && !env.run(`isAmbiguous_(new Error('HTTP 429: x'))`));
+});
+
+test('DV360: ответ на создание потерялся (503) — запрос находится по названию, второй не создаётся; потерянный запуск — отчёт по списку', () => {
+  const env = makeEnv(); env.load('Code.gs'); fakeClock(env);
+  let creates = 0, runs = 0, created = null;
+  env.routes.push({ match: (u, o) => o.method === 'delete', reply: { body: '' } });
+  env.routes.push({ match: (u) => u.includes('/v2/queries?pageSize'), reply: () => ({ body: created ? { queries: [created] } : {} }) });
+  env.routes.push({ match: (u) => u.endsWith('/v2/queries'), reply: (u, o) => { creates++; created = { queryId: '900', metadata: JSON.parse(o.payload).metadata }; return { code: 503, body: { error: 'backend' } }; } });
+  env.routes.push({ match: (u) => u.endsWith('/v2/queries/900:run'), reply: () => { runs++; return { code: 502, body: { error: 'bad gw' } }; } });
+  env.routes.push({ match: (u) => u.includes('/v2/queries/900/reports?'), reply: { body: { reports: [{ key: { queryId: '900', reportId: '77' } }] } } });
+  env.routes.push({ match: (u) => u.endsWith('/v2/queries/900/reports/77'), reply: { body: { metadata: { status: { state: 'DONE' }, googleCloudStoragePath: 'https://storage.googleapis.com/x.csv' } } } });
+  env.routes.push({ match: (u) => u.startsWith('https://storage.googleapis.com/'), reply: { body: DV_CSV } });
+  const t = untilReady(env, `dv360_({account:'123456', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`);
+  assert.strictEqual(t.rows.length, 2);
+  assert.strictEqual(creates, 1); assert.strictEqual(runs, 1);               // ни создание, ни запуск не повторены вслепую
+});
+
+test('CM360: созданный раньше отчёт с тем же именем переиспользуется; потерянный ответ на создание — поиск по имени', () => {
+  const env = makeEnv(); env.load('Code.gs'); fakeClock(env);
+  const API = 'https://dfareporting.googleapis.com/dfareporting/v5/';
+  let creates = 0, existing = [];
+  env.routes.push({ match: (u, o) => o.method === 'delete', reply: { body: '' } });
+  env.routes.push({ match: (u) => u.startsWith(API + 'userprofiles/42/reports?scope=MINE'), reply: () => ({ body: { items: existing } }) });
+  env.routes.push({ match: (u) => u === API + 'userprofiles/42/reports', reply: (u, o) => { creates++; existing = [{ id: '9', name: JSON.parse(o.payload).name }]; return { code: 500, body: { error: { message: 'x' } } }; } });
+  env.routes.push({ match: (u) => u.endsWith('/run?synchronous=true'), reply: { body: { id: '5', status: 'REPORT_AVAILABLE' } } });
+  env.routes.push({ match: (u) => u === API + 'reports/9/files/5', reply: { body: { status: 'REPORT_AVAILABLE' } } });
+  env.routes.push({ match: (u) => u === API + 'reports/9/files/5?alt=media', reply: { body: CM_CSV } });
+  const call = `cm360_({account:'42', from:'2026-10-01', to:'2026-10-02', level:'', dims:[], metrics:[], extra:{}})`;
+  assert.strictEqual(env.run(call).rows.length, 2);
+  assert.strictEqual(creates, 1);
+  // отчёт с этим именем уже есть (например, остался от оборванного прогона) — новый не создаётся вовсе
+  creates = 0;
+  assert.strictEqual(env.run(call).rows.length, 2);
+  assert.strictEqual(creates, 0);
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

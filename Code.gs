@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.15';
+const VERSION = '2.16';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -426,6 +426,7 @@ function runLocked_(startRow, onlyRows) {
   const props = runProps_();
   const me = me_();
   const auto = props.getProperty('RUN_AUTO') === '1';
+  restoreAllWrites_();
   let pending = pendingRows_();
 
   // «Сторож»: если Google убьёт выполнение жёстко, триггер поднимет цепочку
@@ -1475,8 +1476,35 @@ function dv360_(c) {
   if (!filters.length) throw new Error('DV360: укажите ID рекламодателя или filters в «Доп. параметрах»');
   const rel = scheduleRange_(c, 'DV360');
   const auth = () => ({ Authorization: 'Bearer ' + ScriptApp.getOAuthToken() });
-  const post = (url, body) => fetchJson_(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body || {}), headers: auth() });
+  // создание и запуск — без слепых повторов 5xx (once): повтор мог бы создать дубль запроса или отчёта
+  const post = (url, body) => fetchJson_(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body || {}), headers: auth(), once: true });
   const params = { type: c.level || 'STANDARD', groupBys: dims, filters: filters, metrics: metrics };
+  // запрос с таким названием (названия уникальны: хэш параметров) — если он уже создан, например ответ на создание потерялся
+  const findQuery = title => {
+    let token = '';
+    for (let page = 0; page < 10; page++) {
+      const j = fetchJson_(DV360_API + 'queries?pageSize=100' + (token ? '&pageToken=' + encodeURIComponent(token) : ''), { headers: auth() });
+      const hit = (j.queries || []).find(q => q.metadata && q.metadata.title === title);
+      if (hit) return hit;
+      token = j.nextPageToken || '';
+      if (!token) return null;
+    }
+    return null;
+  };
+  const createQuery = body => {
+    let q = findQuery(body.metadata.title);
+    if (q) return q;
+    try { q = post(DV360_API + 'queries', body); }
+    catch (e) { if (!isAmbiguous_(e) || !(q = findQuery(body.metadata.title))) throw e; }   // ответ потерялся — запрос мог создаться
+    if (!q.queryId) throw new Error('DV360: площадка не вернула queryId');
+    return q;
+  };
+  // запуск: при сбое ответа не повторяем — отчёт найдём по списку отчётов запроса
+  const runQuery = queryId => {
+    try { return post(DV360_API + 'queries/' + queryId + ':run', {}); }
+    catch (e) { if (!isAmbiguous_(e)) throw e; console.warn('DV360 run: нет ответа (' + e.message + ') — найду отчёт по списку'); return null; }
+  };
+  const latestReport = queryId => (fetchJson_(DV360_API + 'queries/' + queryId + '/reports?orderBy=' + encodeURIComponent('key.reportId desc') + '&pageSize=1', { headers: auth() }).reports || [])[0];
   // ссылка на файл в Cloud Storage уже подписана — токен туда не отправляем
   const download = url => {
     if (!/^https:\/\/storage\.googleapis\.com\//.test(url || '')) throw new Error('DV360: неожиданная ссылка на файл отчёта');
@@ -1492,18 +1520,17 @@ function dv360_(c) {
     text = scheduledReport_({
       name: 'DV360',
       create: () => {
-        const q = post(DV360_API + 'queries', {
+        const q = createQuery({
           metadata: { title: 'gs_daily_' + hash_(def), dataRange: { range: rel }, format: 'CSV' },
           params: params,
           schedule: { frequency: 'DAILY', startDate: dateObj_(today), endDate: dateObj_(addDays_(today, 365)), nextRunTimezoneCode: tz }
         });
-        if (!q.queryId) throw new Error('DV360: площадка не вернула queryId');
-        post(DV360_API + 'queries/' + q.queryId + ':run', {});
+        runQuery(q.queryId);
         return { queryId: String(q.queryId) };
       },
-      run: st => post(DV360_API + 'queries/' + st.queryId + ':run', {}),
+      run: st => runQuery(st.queryId),
       latest: st => {
-        const rep = (fetchJson_(DV360_API + 'queries/' + st.queryId + '/reports?orderBy=' + encodeURIComponent('key.reportId desc') + '&pageSize=1', { headers: auth() }).reports || [])[0];
+        const rep = latestReport(st.queryId);
         if (!rep) return { state: 'NONE' };
         const m = rep.metadata || {};
         return { state: stateOf(rep), fresh: dateStr_(m.reportDataStartDate) === c.from && dateStr_(m.reportDataEndDate) === c.to, url: m.googleCloudStoragePath };
@@ -1524,12 +1551,20 @@ function dv360_(c) {
     text = asyncReport_({
       name: 'DV360',
       create: () => {
-        const q = post(DV360_API + 'queries', query);
-        if (!q.queryId) throw new Error('DV360: площадка не вернула queryId');
-        const rep = post(DV360_API + 'queries/' + q.queryId + ':run', {});
-        return { queryId: String(q.queryId), reportId: String((rep.key && rep.key.reportId) || '') };
+        const q = createQuery(query);
+        const rep = runQuery(q.queryId);
+        return { queryId: String(q.queryId), reportId: String((rep && rep.key && rep.key.reportId) || '') };
       },
       poll: job => {
+        if (!job.reportId) {   // ответ на запуск потерялся — берём последний отчёт запроса
+          const last = latestReport(job.queryId);
+          if (!last) {
+            // отчёта нет и через 5 минут — значит, запуск не дошёл: запускаем ещё раз (один раз)
+            if (!job.rerun && Date.now() - job.created > 5 * 60 * 1000) { runQuery(job.queryId); job.rerun = true; }
+            return 'RUNNING';
+          }
+          job.reportId = String(last.key.reportId);
+        }
         const rep = fetchJson_(DV360_API + 'queries/' + job.queryId + '/reports/' + job.reportId, { headers: auth() });
         if (stateOf(rep) === 'DONE') job.url = rep.metadata.googleCloudStoragePath;
         return stateOf(rep);
@@ -1555,7 +1590,8 @@ const CM360_API = 'https://dfareporting.googleapis.com/dfareporting/v5/';
 /** ID — profile id (пусто — первый профиль аккаунта Google). Разбивки и метрики — имена из Report Builder API. */
 function cm360_(c) {
   const auth = () => ({ Authorization: 'Bearer ' + ScriptApp.getOAuthToken() });
-  const post = (url, body) => fetchJson_(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body || {}), headers: auth() });
+  // создание отчёта — без слепых повторов 5xx (once): повтор создал бы второй отчёт
+  const post = (url, body) => fetchJson_(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body || {}), headers: auth(), once: true });
   const props = PropertiesService.getUserProperties();   // у каждого участника — свой профиль CM360
   let profileId = c.account.replace(/\s+/g, '');
   if (profileId && !/^\d+$/.test(profileId)) throw new Error('CM360: profile id — только цифры');
@@ -1596,6 +1632,26 @@ function cm360_(c) {
   const download = (reportId, fileId) => fetchText_(CM360_API + 'reports/' + reportId + '/files/' + fileId + '?alt=media', { headers: auth() });
   const stateOf = f => f.status === 'REPORT_AVAILABLE' ? 'DONE' : f.status === 'PROCESSING' || f.status === 'QUEUED' ? 'RUNNING' : 'FAILED';
   const criteria = dr => ({ dateRange: dr, dimensions: dims.map(n => ({ name: n })), metricNames: metrics });
+  // отчёт с таким именем (имена уникальны: хэш параметров), если он уже создан — например, ответ на создание потерялся
+  const findReport = name => {
+    let token = '';
+    for (let page = 0; page < 10; page++) {
+      const j = fetchJson_(base + '?scope=MINE&maxResults=100' + (token ? '&pageToken=' + encodeURIComponent(token) : ''), { headers: auth() });
+      const hit = (j.items || []).find(r => r.name === name);
+      if (hit) return hit;
+      token = j.nextPageToken || '';
+      if (!token) return null;
+    }
+    return null;
+  };
+  const createReport = body => {
+    let rep = findReport(body.name);
+    if (rep) return rep;
+    try { rep = post(base, body); }
+    catch (e) { if (!isAmbiguous_(e) || !(rep = findReport(body.name))) throw e; }
+    if (!rep.id) throw new Error('CM360: площадка не вернула id отчёта');
+    return rep;
+  };
 
   let text;
   if (rel) {
@@ -1605,12 +1661,11 @@ function cm360_(c) {
     text = scheduledReport_({
       name: 'CM360',
       create: () => {
-        const rep = post(base, {
+        const rep = createReport({
           name: 'gs_daily_' + hash_(def), type: c.level || 'STANDARD', format: 'CSV',
           criteria: criteria({ relativeDateRange: rel }),
           schedule: { active: true, repeats: 'DAILY', every: 1, startDate: today, expirationDate: addDays_(today, 365), timezone: tz }
         });
-        if (!rep.id) throw new Error('CM360: площадка не вернула id отчёта');
         run(rep.id);
         return { profileId: profileId, reportId: String(rep.id) };
       },
@@ -1634,8 +1689,7 @@ function cm360_(c) {
     text = asyncReport_({
       name: 'CM360',
       create: () => {
-        const rep = post(base, report);
-        if (!rep.id) throw new Error('CM360: площадка не вернула id отчёта');
+        const rep = createReport(report);
         const file = run(rep.id);
         return { profileId: profileId, reportId: String(rep.id), fileId: String(file.id || '') };
       },
@@ -2551,8 +2605,15 @@ function getToken_(key) {
     '. Меню «📊 Коннектор» → «Вход через OAuth» или «Ввести токены доступа».');
 }
 
+/**
+ * GET/POST с повторами при лимитах и сбоях площадки. options.once = true — для запросов, которые что-то создают
+ * или запускают (новый отчёт, запуск): 5xx не повторяется вслепую — площадка могла уже выполнить запрос,
+ * и повтор создал бы дубль. 429 повторяется всегда: при нём площадка запрос не выполняет.
+ */
 function fetchJson_(url, options) {
   const opt = Object.assign({ muteHttpExceptions: true }, options || {});
+  const once = !!opt.once;
+  delete opt.once;
   for (let attempt = 0; attempt < 4; attempt++) {
     checkTime_();
     const resp = UrlFetchApp.fetch(url, opt);
@@ -2564,7 +2625,7 @@ function fetchJson_(url, options) {
     const metaCode = metaErr ? metaErr.code : undefined;
     // Meta отвечает кодом 1 и на «слишком большой запрос» — повтор того же запроса бесполезен
     const tooBig = metaCode === 1 && /reduce the amount of data/i.test(String(metaErr.message || ''));
-    const retry = code === 429 || code >= 500 ||
+    const retry = code === 429 || (code >= 500 && !once) ||
       (metaCode !== undefined && !tooBig && META_RETRY_CODES.indexOf(metaCode) >= 0) ||   // Meta: лимит как HTTP 400
       (json && json.code === 40100);                                                     // TikTok: лимит как HTTP 200
     if (retry) {
@@ -2577,6 +2638,11 @@ function fetchJson_(url, options) {
     return json;
   }
   throw new Error('Сервис перегружен или недоступен (несколько повторов подряд). Попробуйте позже.');
+}
+
+/** Ошибка, после которой неизвестно, выполнила ли площадка запрос (5xx, обрыв): не 4xx-отказ. */
+function isAmbiguous_(e) {
+  return !/^HTTP 4\d\d/.test(String(e && e.message || e)) && !/^HTTP 429/.test(String(e && e.message || e));
 }
 
 function errorText_(json, text) {
@@ -2606,6 +2672,7 @@ function writeTable_(name, table, range, cfg) {
   const ss = SpreadsheetApp.getActive();
   if (name === CONFIG_SHEET || name === RATES_SHEET || name === EMAIL_SHEET || name === COMPARE_SHEET) throw new Error('Нельзя писать данные в лист «' + name + '»');
   const sh = ss.getSheetByName(name) || ss.insertSheet(name);
+  restoreWrite_(sh);   // прошлая запись в этот лист оборвалась — сначала возвращаем лист в исходное состояние
   const tz = ss.getSpreadsheetTimeZone();
   const mode = (cfg && cfg.mode) || (table.replace ? 'replace' : '');   // источник-снимок (Airtable) — перезапись
   const key = (cfg && cfg.sharedKey) || '';   // непусто → лист общий для нескольких строк настроек
@@ -2694,23 +2761,31 @@ function writeTable_(name, table, range, cfg) {
   const idCol = headers.map(h => h === ACCOUNT_HEADER || isIdField_(h));
   // textAll — записи Airtable/Typeform: все строки как текст, кроме даты (остаётся датой для истории)
   const textCol = headers.map(h => (table.textAll && !DATE_HEADER.test(String(h))) || isTextField_(h));
-  idCol.forEach((isId, i) => { if (isId) sh.getRange(1, i + 1, total, 1).setNumberFormat('@'); });
 
-  sh.getRange(1, 1, 1, width).setValues([headers]);
-  const CHUNK = 20000;
-  for (let s0 = 0; s0 < data.length; s0 += CHUNK) {
-    const chunk = data.slice(s0, s0 + CHUNK).map(r => r.map((v, i) => idCol[i] ? v
-      : textCol[i] && typeof v === 'string' && v !== '' ? "'" + v   // апостроф: Sheets не превратит в число/дату/формулу
-      : safeCell_(v)));
-    sh.getRange(2 + skip + s0, 1, chunk.length, width).setValues(chunk);
+  // запись в несколько шагов не атомарна: сначала копия перезаписываемой части, при сбое — возврат к ней
+  beginWrite_(sh, skip, oldRows, oldCols);
+  try {
+    idCol.forEach((isId, i) => { if (isId) sh.getRange(1, i + 1, total, 1).setNumberFormat('@'); });
+    sh.getRange(1, 1, 1, width).setValues([headers]);
+    const CHUNK = 20000;
+    for (let s0 = 0; s0 < data.length; s0 += CHUNK) {
+      const chunk = data.slice(s0, s0 + CHUNK).map(r => r.map((v, i) => idCol[i] ? v
+        : textCol[i] && typeof v === 'string' && v !== '' ? "'" + v   // апостроф: Sheets не превратит в число/дату/формулу
+        : safeCell_(v)));
+      sh.getRange(2 + skip + s0, 1, chunk.length, width).setValues(chunk);
+    }
+    // хвост от прежней, более длинной выгрузки
+    if (oldRows > total) sh.getRange(total + 1, 1, oldRows - total, Math.max(oldCols, width)).clearContent();
+    if (oldCols > width) sh.getRange(1, width + 1, Math.max(total, oldRows), oldCols - width).clearContent();
+
+    // колонка даты — в формате DATE_FORMAT (или date_format строки); значения остаются датами
+    const dateCol = dateName ? headers.indexOf(dateName) : headers.findIndex(h => DATE_HEADER.test(String(h)));
+    if (dateCol >= 0 && data.length) sh.getRange(2 + skip, dateCol + 1, data.length, 1).setNumberFormat((cfg && cfg.dateFormat) || DATE_FORMAT);
+  } catch (e) {
+    restoreWrite_(sh);   // лист как до записи; историю не портим
+    throw e;
   }
-  // хвост от прежней, более длинной выгрузки
-  if (oldRows > total) sh.getRange(total + 1, 1, oldRows - total, Math.max(oldCols, width)).clearContent();
-  if (oldCols > width) sh.getRange(1, width + 1, Math.max(total, oldRows), oldCols - width).clearContent();
-
-  // колонка даты — в формате DATE_FORMAT (или date_format строки); значения остаются датами
-  const dateCol = dateName ? headers.indexOf(dateName) : headers.findIndex(h => DATE_HEADER.test(String(h)));
-  if (dateCol >= 0 && data.length) sh.getRange(2 + skip, dateCol + 1, data.length, 1).setNumberFormat((cfg && cfg.dateFormat) || DATE_FORMAT);
+  endWrite_(sh);
   sh.getRange(1, 1, 1, width).setFontWeight('bold').setBackground('#f3f4f6');
   sh.setFrozenRows(1);
 
@@ -2720,6 +2795,76 @@ function writeTable_(name, table, range, cfg) {
     p.setWarningOnly(true);
   }
   return 'OK';
+}
+
+// ---------- журнал записи: восстановление листа после оборванной записи ----------
+// Перед записью перезаписываемая часть листа (заголовок и строки от первой изменяемой) копируется на скрытый
+// лист-копию, в свойствах скрипта — отметка. Запись прошла — отметка снимается. Упала с ошибкой — лист сразу
+// возвращается из копии. Оборвалась (Google остановил выполнение) — возврат при следующей записи в этот лист
+// или в начале следующего прогона. Так полузаписанный лист не становится «историей» с дублями строк.
+
+function writeKey_(name) { return 'WRITEJ_' + hash_(name); }
+function backupName_(name) { return ('⟲ копия ' + name).slice(0, 99); }
+
+function beginWrite_(sh, skip, oldRows, oldCols) {
+  const ss = SpreadsheetApp.getActive();
+  const name = sh.getName();
+  const j = { name: name, skip: skip, oldRows: oldRows, oldCols: oldCols, at: Date.now() };
+  if (oldRows > 0 && oldCols > 0) {
+    let bs = ss.getSheetByName(backupName_(name));
+    if (!bs) { bs = ss.insertSheet(backupName_(name)); bs.hideSheet(); }
+    bs.clear();
+    const need = 1 + Math.max(0, oldRows - 1 - skip);
+    if (bs.getMaxRows() < need) bs.insertRowsAfter(bs.getMaxRows(), need - bs.getMaxRows());
+    if (bs.getMaxColumns() < oldCols) bs.insertColumnsAfter(bs.getMaxColumns(), oldCols - bs.getMaxColumns());
+    sh.getRange(1, 1, 1, oldCols).copyTo(bs.getRange(1, 1));
+    if (oldRows - 1 - skip > 0) sh.getRange(2 + skip, 1, oldRows - 1 - skip, oldCols).copyTo(bs.getRange(2, 1));
+  }
+  PropertiesService.getScriptProperties().setProperty(writeKey_(name), JSON.stringify(j));
+}
+
+function endWrite_(sh) {
+  const name = sh.getName();
+  PropertiesService.getScriptProperties().deleteProperty(writeKey_(name));
+  const bs = SpreadsheetApp.getActive().getSheetByName(backupName_(name));
+  if (bs) bs.clear();   // копия больше не нужна; сам скрытый лист остаётся для следующих записей
+}
+
+/** Возвращает лист к состоянию до оборванной записи. true — был что восстанавливать. */
+function restoreWrite_(sh) {
+  const props = PropertiesService.getScriptProperties();
+  const name = sh.getName();
+  let j = null;
+  try { j = JSON.parse(props.getProperty(writeKey_(name)) || 'null'); } catch (ignore) {}
+  if (!j) return false;
+  const lastRow = sh.getLastRow(), lastCol = sh.getLastColumn();
+  const cols = Math.max(lastCol, j.oldCols, 1);
+  // всё, что могла изменить запись: заголовок и строки начиная с первой изменяемой
+  if (lastRow >= 1) sh.getRange(1, 1, 1, cols).clearContent();
+  if (lastRow >= 2 + j.skip) sh.getRange(2 + j.skip, 1, lastRow - 1 - j.skip, cols).clearContent();
+  if (j.skip > 0 && lastCol > j.oldCols) sh.getRange(2, j.oldCols + 1, j.skip, lastCol - j.oldCols).clearContent();
+  const bs = SpreadsheetApp.getActive().getSheetByName(backupName_(name));
+  if (j.oldRows > 0 && bs) {
+    bs.getRange(1, 1, 1, j.oldCols).copyTo(sh.getRange(1, 1));
+    if (j.oldRows - 1 - j.skip > 0) bs.getRange(2, 1, j.oldRows - 1 - j.skip, j.oldCols).copyTo(sh.getRange(2 + j.skip, 1));
+    bs.clear();
+  }
+  props.deleteProperty(writeKey_(name));
+  console.warn('Лист «' + name + '» восстановлен после оборванной записи');
+  return true;
+}
+
+/** В начале прогона: восстановить все листы, запись в которые оборвалась (даже если их больше не обновляют). */
+function restoreAllWrites_() {
+  const props = PropertiesService.getScriptProperties();
+  const ss = SpreadsheetApp.getActive();
+  props.getKeys().filter(k => k.indexOf('WRITEJ_') === 0).forEach(k => {
+    let j = null;
+    try { j = JSON.parse(props.getProperty(k)); } catch (ignore) {}
+    const sh = j && ss.getSheetByName(j.name);
+    if (!sh) { props.deleteProperty(k); return; }
+    if (restoreWrite_(sh)) pushError_('⚠ Лист «' + j.name + '»: прошлая запись оборвалась — лист восстановлен, данные за её период загрузятся заново');
+  });
 }
 
 /** Дата ячейки в формате yyyy-MM-dd (Sheets возвращает Date для строк вида 2026-01-31). */
