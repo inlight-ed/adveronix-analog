@@ -1285,4 +1285,60 @@ test('CM360 synchronous: обрыв/5xx — без повтора запуска
   assert.throws(() => env.run(call(4)), /CM360: HTTP 400: Invalid metric: foo/);
 });
 
+// ---------- v2.9: даты dd-mm-yyyy ----------
+test('Ввод дат: дд-мм-гггг, дд.мм.гггг, дд/мм/гггг и ISO; несуществующие и американские — ошибка', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  ['09-12-2026', '9-12-2026', '09.12.2026', '09/12/2026', '2026-12-09', '2026-12-9'].forEach((x) =>
+    assert.strictEqual(env.run(`parseUserDate_('${x}')`), '2026-12-09', x));
+  assert.strictEqual(env.run(`parseUserDate_('03-04-2026')`), '2026-04-03');   // всегда день-месяц
+  assert.throws(() => env.run(`parseUserDate_('12-25-2026')`), /Такой даты нет/);   // mm-dd не угадываем
+  assert.throws(() => env.run(`parseUserDate_('31-02-2026')`), /Такой даты нет/);
+  assert.throws(() => env.run(`parseUserDate_('9 дек')`), /дд-мм-гггг/);
+});
+
+test('Период: диапазон и одна дата в дд-мм-гггг, открытый диапазон, ячейка-дата; ошибки — в дд-мм-гггг', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const r = (x) => JSON.parse(json(env.run(`resolvePeriod_(${x})`)));
+  assert.deepStrictEqual(r(`'01-12-2026:09-12-2026'`), { from: '2026-12-01', to: '2026-12-09' });
+  assert.deepStrictEqual(r(`'01.12.2026:09.12.2026'`), { from: '2026-12-01', to: '2026-12-09' });
+  assert.deepStrictEqual(r(`'2026-12-01:09-12-2026'`), { from: '2026-12-01', to: '2026-12-09' });
+  assert.deepStrictEqual(r(`'09-12-2026'`), { from: '2026-12-09', to: '2026-12-09' });
+  assert.strictEqual(r(`'01-01-2026:'`).to, iso(-1));                       // открытый — по вчера
+  assert.deepStrictEqual(r(`new Date(Date.UTC(2026, 11, 9))`), { from: '2026-12-09', to: '2026-12-09' });
+  assert.deepStrictEqual(r(`'LAST_7_DAYS'`), { from: iso(-7), to: iso(-1) });   // ключевые слова — как раньше
+  assert.throws(() => env.run(`resolvePeriod_('09-12-2026:01-12-2026')`), /Начало периода позже конца: 09-12-2026 → 01-12-2026/);
+  assert.throws(() => env.run(`resolvePeriod_('вчера')`), /Не понял период/);
+});
+
+test('Даты на листе — в формате дд-мм-гггг (значения остаются датами), date_format строки и mode=replace', () => {
+  const { env, cfg } = ga4Env();
+  setGa4(env, 1);
+  cfg.data[1] = [true, 'GA4', '1', 'GA4', new Date(Date.UTC(2026, 9, 5)), '', 'date,sessionDefaultChannelGroup', 'sessions', '', '', '', ''];
+  env.run('refreshAll()');
+  const sh = env.sheets.GA4;
+  assert.ok(/^✅ OK  05-10-2026 → 05-10-2026/.test(cfg.data[1][9]), cfg.data[1][9]);   // период из ячейки-даты, статус в дд-мм-гггг
+  assert.strictEqual(sh.fmt[1], 'dd-mm-yyyy');
+  assert.ok(isDate(sh.data[1][0]));                                          // на листе — дата, не текст
+  cfg.data[1][8] = 'date_format=yyyy-mm-dd';
+  env.run('refreshAll()');
+  assert.strictEqual(sh.fmt[1], 'yyyy-mm-dd');
+  assert.ok(/^✅ OK  2026-10-05 → 2026-10-05/.test(cfg.data[1][9]), cfg.data[1][9]);
+  // date_format служебный — в API не уходит; неверный — понятная ошибка
+  const c = env.run(`parseRow_(['', 'META', 'act_1', 'M', 'LAST_7_DAYS', '', '', '', 'date_format=dd.mm.yyyy; limit=10'])`);
+  assert.deepStrictEqual(JSON.parse(json(c.extra)), { limit: '10' }); assert.strictEqual(c.dateFormat, 'dd.mm.yyyy');
+  assert.throws(() => env.run(`parseRow_(['', 'META', 'act_1', 'M', 'LAST_7_DAYS', '', '', '', 'date_format=<b>'])`), /date_format=/);
+  // mode=replace: история не копится, но дата всё равно в нужном формате
+  env.run(`writeTable_('R', {headers:['date','x'], rows:[['2026-10-01',1]]}, {from:'2026-10-01',to:'2026-10-01'}, {mode:'replace'})`);
+  assert.strictEqual(env.sheets.R.fmt[1], 'dd-mm-yyyy');
+});
+
+test('Google Ads: колонка segments.date — в формате дд-мм-гггг', () => {
+  const env = makeEnv();
+  env.SpreadsheetApp.openByUrl = () => env.SpreadsheetApp.getActive(); env.Logger = { log() {} };
+  env.AdsApp = { search: () => { const rows = [{ segments: { date: iso(-1) }, metrics: { clicks: '1' } }]; let i = 0; return { hasNext: () => i < rows.length, next: () => rows[i++] }; } };
+  env.load('GoogleAds.js');
+  env.run(`REPORTS.length = 0; REPORTS.push({sheet:'Ads', query:'SELECT segments.date, metrics.clicks FROM campaign WHERE {DATES}', days: 1}); main();`);
+  assert.strictEqual(env.sheets.Ads.fmt[1], 'dd-mm-yyyy');
+});
+
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

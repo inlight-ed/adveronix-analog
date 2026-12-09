@@ -11,9 +11,12 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.8.1';
+const VERSION = '2.9';
 
 const CONFIG_SHEET = 'Отчёты';
+// Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
+// Для отдельной строки можно задать date_format=yyyy-mm-dd в «Доп. параметрах».
+const DATE_FORMAT = 'dd-mm-yyyy';
 const META_API_VERSION = 'v26.0';
 const TIKTOK_API = 'https://business-api.tiktok.com/open_api/v1.3';
 const YANDEX_DIRECT_REPORTS_URL = 'https://api.direct.yandex.com/json/v5/reports';
@@ -148,7 +151,7 @@ function setupConfigSheet() {
     SpreadsheetApp.newDataValidation().requireValueInList(Object.keys(CONNECTORS), true).setAllowInvalid(false).build());
   sh.getRange(2, COL.PERIOD, rows, 1).setDataValidation(
     SpreadsheetApp.newDataValidation().requireValueInList(PERIODS, true).setAllowInvalid(true)
-      .setHelpText('Можно выбрать из списка, указать LAST_N_DAYS (например LAST_60_DAYS) или диапазон 2026-01-01:2026-01-31').build());
+      .setHelpText('Можно выбрать из списка, указать LAST_N_DAYS (например LAST_60_DAYS), дату 09-12-2026 или диапазон 01-12-2026:09-12-2026 (01-12-2026: — по вчера)').build());
   sh.getRange(2, COL.ACCOUNT, rows, 1).setNumberFormat('@');
 
   const widths = [50, 140, 190, 130, 120, 200, 220, 330, 220, 260, 140, 70];
@@ -422,7 +425,7 @@ function runRow_(sh, r, row, manual) {
     const written = writeTable_(cfg.sheet, table, { from: cfg.from, to: cfg.to }, cfg);
     const note = written === 'EMPTY' ? ' (данных нет — лист не менялся)' : '';
     sh.getRange(r, COL.STATUS, 1, 3).setValues([[(table.warning ? '⚠ ' + table.warning + '  ' : '✅ OK  ') +
-      cfg.from + ' → ' + cfg.to + note, new Date(), table.rows.length]]);
+      showDate_(cfg.from, cfg.dateFormat) + ' → ' + showDate_(cfg.to, cfg.dateFormat) + note, new Date(), table.rows.length]]);
     props.deleteProperty(attKey);
     return table.warning ? { error: '⚠ ' + table.warning } : null;
   } catch (e) {
@@ -470,10 +473,14 @@ function parseRow_(row) {
   const source = String(row[COL.SOURCE - 1]).trim().toUpperCase();
   const connector = CONNECTORS[source];
   if (!connector) throw new Error('Неизвестный источник «' + source + '». Допустимо: ' + Object.keys(CONNECTORS).join(', '));
-  const period = resolvePeriod_(String(row[COL.PERIOD - 1] || '').trim());
+  const rawPeriod = row[COL.PERIOD - 1];
+  const period = resolvePeriod_(typeof rawPeriod === 'string' ? rawPeriod.trim() : rawPeriod);
   const extra = parseExtra_(row[COL.EXTRA - 1]);
   const mode = String(extra.mode || '').toLowerCase();
   delete extra.mode;   // служебный параметр (upsert / replace), в API не передаётся
+  const dateFormat = extra.date_format || '';
+  delete extra.date_format;   // служебный: формат дат на листе, в API не передаётся
+  if (dateFormat && !/^[dmy]+([-.\/ ][dmy]+)*$/i.test(dateFormat)) throw new Error('date_format=' + dateFormat + ': например dd-mm-yyyy или yyyy-mm-dd');
   if (['', 'upsert', 'replace'].indexOf(mode) < 0) throw new Error('mode=' + mode + ': допустимо upsert или replace');
   return {
     source: source,
@@ -482,7 +489,8 @@ function parseRow_(row) {
     sheet: String(row[COL.SHEET - 1] || '').trim() || source,
     from: period.from,
     to: period.to,
-    period: (String(row[COL.PERIOD - 1] || '').trim() || 'LAST_30_DAYS').toUpperCase().replace(/\s+/g, ''),
+    period: (typeof rawPeriod === 'string' && rawPeriod.trim() ? rawPeriod.trim() : 'LAST_30_DAYS').toUpperCase().replace(/\s+/g, ''),
+    dateFormat: dateFormat,
     level: String(row[COL.LEVEL - 1] || '').trim(),
     dims: splitList_(row[COL.DIMS - 1]),
     metrics: SQL_SOURCES[source] ? [] : splitList_(row[COL.METRICS - 1]),
@@ -1940,7 +1948,9 @@ function writeTable_(name, table, range, cfg) {
   if (oldRows > total) sh.getRange(total + 1, 1, oldRows - total, Math.max(oldCols, width)).clearContent();
   if (oldCols > width) sh.getRange(1, width + 1, Math.max(total, oldRows), oldCols - width).clearContent();
 
-  if (dateName && data.length) sh.getRange(2 + skip, headers.indexOf(dateName) + 1, data.length, 1).setNumberFormat('yyyy-mm-dd');
+  // колонка даты — в формате DATE_FORMAT (или date_format строки); значения остаются датами
+  const dateCol = dateName ? headers.indexOf(dateName) : headers.findIndex(h => DATE_HEADER.test(String(h)));
+  if (dateCol >= 0 && data.length) sh.getRange(2 + skip, dateCol + 1, data.length, 1).setNumberFormat((cfg && cfg.dateFormat) || DATE_FORMAT);
   sh.getRange(1, 1, 1, width).setFontWeight('bold').setBackground('#f3f4f6');
   sh.setFrozenRows(1);
 
@@ -1996,6 +2006,35 @@ function normalize_(header, v) {
   return v;
 }
 
+/**
+ * Дата, введённая пользователем: dd-mm-yyyy, dd.mm.yyyy, dd/mm/yyyy или yyyy-mm-dd → yyyy-MM-dd.
+ * Американский порядок mm-dd не угадываем: 03-04-2026 — это 3 апреля. Несуществующая дата — ошибка.
+ */
+function parseUserDate_(s) {
+  const t = String(s).trim();
+  let y, mo, d, m;
+  if ((m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/))) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+  else if ((m = t.match(/^(\d{1,2})[-.\/](\d{1,2})[-.\/](\d{4})$/))) { d = +m[1]; mo = +m[2]; y = +m[3]; }
+  else throw new Error('Не понял дату «' + t + '». Пишите дд-мм-гггг, например 09-12-2026');
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+    throw new Error('Такой даты нет: «' + t + '» (формат дд-мм-гггг)');
+  }
+  return dt.toISOString().slice(0, 10);
+}
+
+/** yyyy-MM-dd → как в DATE_FORMAT (для статусов и сообщений). */
+function showDate_(iso, fmt) {
+  const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return String(iso);
+  return String(fmt || DATE_FORMAT).replace(/yyyy/i, m[1]).replace(/mm/i, m[2]).replace(/dd/i, m[3]);
+}
+
+/**
+ * Период строки. p — текст ячейки или дата (если Sheets сам превратил введённое «09.12.2026» в дату).
+ * Текст: TODAY, YESTERDAY, LAST_N_DAYS, THIS_MONTH, LAST_MONTH, THIS_YEAR, дата 09-12-2026,
+ * диапазон 01-12-2026:09-12-2026, открытый диапазон 01-12-2026: (по вчера). Даты — дд-мм-гггг или гггг-мм-дд.
+ */
 function resolvePeriod_(p) {
   const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
   const todayStr = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
@@ -2004,18 +2043,26 @@ function resolvePeriod_(p) {
   const base = Date.UTC(y, m - 1, d);
   const iso = ms => new Date(ms).toISOString().slice(0, 10);
   const daysAgo = n => iso(base - n * 864e5);
-  const P = (p || 'LAST_30_DAYS').toUpperCase().replace(/\s+/g, '');
 
-  let mm, out;
-  if (P === 'TODAY') out = { from: daysAgo(0), to: daysAgo(0) };
-  else if (P === 'YESTERDAY') out = { from: daysAgo(1), to: daysAgo(1) };
-  else if ((mm = P.match(/^LAST_(\d+)_DAYS$/)) && Number(mm[1]) > 0) out = { from: daysAgo(Number(mm[1])), to: daysAgo(1) };
-  else if (P === 'THIS_MONTH') out = { from: iso(Date.UTC(y, m - 1, 1)), to: daysAgo(0) };
-  else if (P === 'LAST_MONTH') out = { from: iso(Date.UTC(y, m - 2, 1)), to: iso(Date.UTC(y, m - 1, 0)) };
-  else if (P === 'THIS_YEAR') out = { from: iso(Date.UTC(y, 0, 1)), to: daysAgo(0) };
-  else if ((mm = P.match(/^(\d{4}-\d{2}-\d{2}):(\d{4}-\d{2}-\d{2})?$/))) out = { from: mm[1], to: mm[2] || daysAgo(1) };
-  else throw new Error('Не понял период «' + p + '». Примеры: LAST_30_DAYS, LAST_MONTH, 2026-01-01:2026-01-31, 2026-01-01:');
-  if (out.from > out.to) throw new Error('Начало периода позже конца: ' + out.from + ' → ' + out.to);
+  let out;
+  if (Object.prototype.toString.call(p) === '[object Date]') {   // ячейка-дата → один день
+    if (isNaN(p.getTime())) throw new Error('В колонке «Период» неверная дата');
+    const one = Utilities.formatDate(p, tz, 'yyyy-MM-dd');
+    out = { from: one, to: one };
+  } else {
+    const P = String(p === null || p === undefined || p === '' ? 'LAST_30_DAYS' : p).toUpperCase().replace(/\s+/g, '');
+    let mm;
+    if (P === 'TODAY') out = { from: daysAgo(0), to: daysAgo(0) };
+    else if (P === 'YESTERDAY') out = { from: daysAgo(1), to: daysAgo(1) };
+    else if ((mm = P.match(/^LAST_(\d+)_DAYS$/)) && Number(mm[1]) > 0) out = { from: daysAgo(Number(mm[1])), to: daysAgo(1) };
+    else if (P === 'THIS_MONTH') out = { from: iso(Date.UTC(y, m - 1, 1)), to: daysAgo(0) };
+    else if (P === 'LAST_MONTH') out = { from: iso(Date.UTC(y, m - 2, 1)), to: iso(Date.UTC(y, m - 1, 0)) };
+    else if (P === 'THIS_YEAR') out = { from: iso(Date.UTC(y, 0, 1)), to: daysAgo(0) };
+    else if ((mm = P.match(/^([\d.\/-]+):([\d.\/-]*)$/))) out = { from: parseUserDate_(mm[1]), to: mm[2] ? parseUserDate_(mm[2]) : daysAgo(1) };
+    else if (/^[\d.\/-]+$/.test(P)) { const one = parseUserDate_(P); out = { from: one, to: one }; }
+    else throw new Error('Не понял период «' + p + '». Примеры: LAST_30_DAYS, LAST_MONTH, 09-12-2026, 01-12-2026:09-12-2026, 01-12-2026:');
+  }
+  if (out.from > out.to) throw new Error('Начало периода позже конца: ' + showDate_(out.from) + ' → ' + showDate_(out.to));
   return out;
 }
 

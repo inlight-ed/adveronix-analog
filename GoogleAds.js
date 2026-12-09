@@ -1,5 +1,5 @@
 /**
- * Выгрузка Google Ads в Google Таблицу — бесплатно, через встроенные «Скрипты Google Ads». v2.8.1
+ * Выгрузка Google Ads в Google Таблицу — бесплатно, через встроенные «Скрипты Google Ads». v2.9
  * История накапливается: в запросе вместо периода пишите {DATES}, а `days` задаёт, сколько последних дней
  * перезагружать при каждом запуске; остальная история на листе сохраняется.
  * Запрос без {DATES} работает как раньше (полная перезапись).
@@ -9,10 +9,11 @@
  * Для очень большого MCC замените последовательный select на AdsManagerApp.executeInParallel.
  */
 
-const VERSION = '2.8.1';
+const VERSION = '2.9';
 
 // ===== НАСТРОЙКИ =====
 const SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/ВАШ_ID_ТАБЛИЦЫ/edit';
+const DATE_FORMAT = 'dd-mm-yyyy';   // как показывать даты на листе (значения остаются датами)
 const ACCOUNT_IDS = [];   // для MCC: ['123-456-7890', '987-654-3210']; для обычного — пусто
 
 // Оповещения об ошибках (необязательно). При ошибке запуск в Google Ads также помечается как неудачный.
@@ -255,7 +256,8 @@ function write_(ss, name, headers, rows, range) {
   }
   if (oldRows > total) sh.getRange(total + 1, 1, oldRows - total, Math.max(oldCols, width)).clearContent();
   if (oldCols > width) sh.getRange(1, width + 1, Math.max(total, oldRows), oldCols - width).clearContent();
-  if (upsert && data.length) sh.getRange(2 + skip, hdr.indexOf(dateName) + 1, data.length, 1).setNumberFormat('yyyy-mm-dd');
+  const dateCol = hdr.indexOf(dateName);
+  if (dateCol >= 0 && data.length) sh.getRange(2 + skip, dateCol + 1, data.length, 1).setNumberFormat(DATE_FORMAT);
   sh.getRange(1, 1, 1, width).setFontWeight('bold').setBackground('#f3f4f6');
   sh.setFrozenRows(1);
   if (sh.getProtections(SpreadsheetApp.ProtectionType.SHEET).length === 0) {
