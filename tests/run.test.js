@@ -1481,4 +1481,47 @@ test('AUTO_FX: строки Meta/TikTok/Директа переводятся б
   assert.strictEqual(JSON.parse(json(plain.run(`parseRow_(['', 'META', 'act_1', '', 'LAST_7_DAYS', '', '', '', '']).fx`))).from, '');
 });
 
+// ---------- v2.12: расчётные метрики calc=… ----------
+test('calc: формулы с приоритетом, скобками, унарным минусом, [имена со скобками], «50,5», деление на ноль — пусто', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  const calc = (headers, rows, src) => JSON.parse(json(env.run(`applyCalc_(${json({ headers, rows })}, parseCalc_(${json(src)}))`)));
+  const t = calc(['date', 'spend', 'clicks', 'revenue', 'Media Cost (Advertiser Currency)', 'actions:purchase'],
+    [['2026-12-09', 100, 10, 300, 40, 4], ['2026-12-10', 0, 0, 0, 0, 0], ['2026-12-11', '50,5', 5, '', 10, 2]],
+    'cpc=spend/clicks, roas=revenue/spend, cpa=spend/actions:purchase, mix=(spend+[Media Cost (Advertiser Currency)])*2-clicks/2, neg=-spend+1, margin=roas-1');
+  assert.deepStrictEqual(t.headers.slice(6), ['cpc', 'roas', 'cpa', 'mix', 'neg', 'margin']);
+  assert.deepStrictEqual(t.rows[0].slice(6), [10, 3, 25, 275, -99, 2]);
+  assert.deepStrictEqual(t.rows[1].slice(6), ['', '', '', 0, 1, '']);       // 0/0 — пустая ячейка, а не ложный 0
+  assert.deepStrictEqual(t.rows[2].slice(6), [10.1, 0, 25.25, 118.5, -49.5, -1]);
+});
+
+test('calc: код в формуле не исполняется; неизвестные колонки и ошибки синтаксиса — понятные сообщения', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.run(`var LEAK = 'секрет'`);
+  const bad = (src, re) => assert.throws(() => env.run(`applyCalc_({headers:['spend','clicks'], rows:[[1,2]]}, parseCalc_(${json(src)}))`), re, src);
+  bad('x=LEAK.length', /нет колонки «LEAK.length»/);
+  bad('x=PropertiesService.getScriptProperties()', /лишнее «\(»/);
+  bad('x=spend; UrlFetchApp.fetch(1)', /в отчёте нет колонки|не понял/);
+  bad("x=this['constructor']", /лишнее|не понял|нет колонки/);
+  bad('x=(spend/clicks', /не хватает «\)»/);
+  bad('x=spend clicks', /лишнее «clicks»/);
+  bad('x=', /обрывается|пустая/);
+  bad('x spend/clicks', /имя=формула/);
+  bad('spend=spend*2', /уже есть в отчёте/);
+  bad('x=cpc*2, cpc=spend/clicks', /нет колонки «cpc»/);                    // ссылаться можно только на метрики левее
+});
+
+test('calc: служебный параметр (в API не уходит), считается после перевода валюты, повторный прогон не дублирует колонку', () => {
+  const { env, cfg } = ga4Env();
+  ratesSheet(env, [['', 'KZT', 500]]);
+  env.AnalyticsData.Properties.runReport = (req) => ({ rows: [{ dimensionValues: [{ value: req.dateRanges[0].endDate.replace(/-/g, '') }], metricValues: [{ value: '10' }, { value: '25000' }] }], rowCount: 1 });
+  cfg.data[1] = [true, 'GA4', '1', 'GA4', 'YESTERDAY', '', 'date', 'sessions,totalRevenue', 'fx_from=KZT; calc=rps=totalRevenue/sessions', '', '', ''];
+  const c = env.run(`parseRow_(${json(cfg.data[1])})`);
+  assert.deepStrictEqual(JSON.parse(json(c.extra)), {});
+  env.run('refreshAll()'); env.run('refreshAll()');
+  const sh = env.sheets.GA4;
+  assert.deepStrictEqual(sh.data[0], ['date', 'sessions', 'totalRevenue', 'fx_currency', 'fx_rate', 'rps']);
+  assert.deepStrictEqual(sh.data[1].slice(1), [10, 50, 'KZT', 500, 5]);    // выручка уже в USD: 50 $ / 10 сессий
+  assert.strictEqual(sh.getLastRow(), 2);
+});
+
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));

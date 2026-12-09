@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.11';
+const VERSION = '2.12';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -430,7 +430,8 @@ function runRow_(sh, r, row, manual) {
   try {
     const cfg = parseRow_(row);
     if (sheetUsers_(sh, cfg.sheet) > 1) cfg.sharedKey = cfg.account ? cfg.source + ':' + cfg.account : cfg.source;
-    const table = convertCurrency_(cfg.connector(cfg), cfg);   // суммы → BASE_CURRENCY, если задан fx_from
+    // суммы → BASE_CURRENCY (если задан fx_from), затем расчётные метрики calc=…
+    const table = applyCalc_(convertCurrency_(cfg.connector(cfg), cfg), cfg.calc);
     const written = writeTable_(cfg.sheet, table, { from: cfg.from, to: cfg.to }, cfg);
     const note = written === 'EMPTY' ? ' (данных нет — лист не менялся)' : '';
     sh.getRange(r, COL.STATUS, 1, 3).setValues([[(table.warning ? '⚠ ' + table.warning + '  ' : '✅ OK  ') +
@@ -501,6 +502,8 @@ function parseRow_(row) {
     if (!fx.from) throw new Error('fx_rate задан без fx_from — укажите валюту кабинета, например fx_from=KZT');
   }
   delete extra.fx_from; delete extra.fx_rate; delete extra.fx_columns;
+  const calc = extra.calc ? parseCalc_(extra.calc) : [];   // расчётные метрики: calc=cpc=spend/clicks, roas=revenue/spend
+  delete extra.calc;
   const dateFormat = extra.date_format || '';
   delete extra.date_format;   // служебный: формат дат на листе, в API не передаётся
   if (dateFormat && !/^[dmy]+([-.\/ ][dmy]+)*$/i.test(dateFormat)) throw new Error('date_format=' + dateFormat + ': например dd-mm-yyyy или yyyy-mm-dd');
@@ -515,6 +518,7 @@ function parseRow_(row) {
     period: (typeof rawPeriod === 'string' && rawPeriod.trim() ? rawPeriod.trim() : 'LAST_30_DAYS').toUpperCase().replace(/\s+/g, ''),
     dateFormat: dateFormat,
     fx: fx,
+    calc: calc,
     level: String(row[COL.LEVEL - 1] || '').trim(),
     dims: splitList_(row[COL.DIMS - 1]),
     metrics: SQL_SOURCES[source] ? [] : splitList_(row[COL.METRICS - 1]),
@@ -1676,6 +1680,134 @@ function convertCurrency_(table, c) {
       if (isFinite(v)) out[i] = Math.round(v / rate * 1e6) / 1e6;
     });
     out[ci] = fx.from; out[ri] = rate;
+    return out;
+  });
+  return Object.assign({}, table, { headers: headers, rows: rows });
+}
+
+// ===================== РАСЧЁТНЫЕ МЕТРИКИ (calc=…) =====================
+// calc=cpc=spend/clicks, roas=revenue/spend — новые колонки из уже выгруженных. Разрешены только числа, имена
+// колонок, + - * / и скобки: формула разбирается своим разборщиком и НЕ исполняется как код. Имя с пробелами
+// или скобками — в квадратных скобках: [Media Cost (Advertiser Currency)]. Деление на ноль — пустая ячейка.
+// Считается по свежим строкам, после перевода валюты; метрика может ссылаться на метрики левее неё.
+
+/** 'cpc=spend/clicks, roas=revenue/spend' → [{ name, ast }]. Ошибка синтаксиса — понятное сообщение. */
+function parseCalc_(s) {
+  return splitCalc_(s).map(part => {
+    const i = part.indexOf('=');
+    if (i <= 0) throw new Error('calc: «' + part + '» — нужно имя=формула, например cpc=spend/clicks');
+    const name = part.slice(0, i).trim();
+    if (!/^[A-Za-z_][\w.:]*$/.test(name)) throw new Error('calc: имя «' + name + '» — латиница, цифры, _ . :');
+    return { name: name, ast: parseFormula_(part.slice(i + 1)) };
+  });
+}
+
+/** Делит по запятым вне квадратных скобок. */
+function splitCalc_(s) {
+  const out = [];
+  let cur = '', depth = 0;
+  for (const ch of String(s)) {
+    if (ch === '[') depth++;
+    if (ch === ']') depth = Math.max(0, depth - 1);
+    if (ch === ',' && !depth) { if (cur.trim()) out.push(cur.trim()); cur = ''; } else cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+/** Формула → дерево: числа, колонки, + - * /, скобки, унарный минус. */
+function parseFormula_(src) {
+  const toks = [];
+  const re = /\s*(?:(\d+(?:\.\d+)?)|(\[[^\]]+\])|([A-Za-z_][\w.:]*)|([-+*/()]))/y;
+  let pos = 0;
+  const text = String(src).trim();
+  while (pos < text.length) {
+    re.lastIndex = pos;
+    const m = re.exec(text);
+    if (!m || m[0].length === 0) throw new Error('calc: не понял «' + text.slice(pos).trim() + '» в формуле «' + text + '»');
+    pos = re.lastIndex;
+    if (m[1]) toks.push({ t: 'num', v: Number(m[1]) });
+    else if (m[2]) toks.push({ t: 'col', v: m[2].slice(1, -1).trim() });
+    else if (m[3]) toks.push({ t: 'col', v: m[3] });
+    else toks.push({ t: 'op', v: m[4] });
+  }
+  let k = 0;
+  const peek = () => toks[k], take = () => toks[k++];
+  const isOp = (tok, ops) => tok && tok.t === 'op' && ops.indexOf(tok.v) >= 0;
+  const expr = () => {
+    let n = term();
+    while (isOp(peek(), '+-')) n = { op: take().v, a: n, b: term() };
+    return n;
+  };
+  const term = () => {
+    let n = factor();
+    while (isOp(peek(), '*/')) n = { op: take().v, a: n, b: factor() };
+    return n;
+  };
+  const factor = () => {
+    const tok = take();
+    if (!tok) throw new Error('calc: формула «' + text + '» обрывается');
+    if (isOp(tok, '-')) return { op: 'neg', a: factor() };
+    if (isOp(tok, '+')) return factor();
+    if (tok.t === 'num') return { num: tok.v };
+    if (tok.t === 'col') return { col: tok.v };
+    if (isOp(tok, '(')) {
+      const n = expr();
+      if (!isOp(take(), ')')) throw new Error('calc: не хватает «)» в формуле «' + text + '»');
+      return n;
+    }
+    throw new Error('calc: лишний «' + tok.v + '» в формуле «' + text + '»');
+  };
+  if (!toks.length) throw new Error('calc: пустая формула');
+  const ast = expr();
+  if (k < toks.length) throw new Error('calc: лишнее «' + toks[k].v + '» в формуле «' + text + '»');
+  return ast;
+}
+
+/** Значение ячейки как число: «50,5» → 50.5, пусто/текст → 0. */
+function calcNum_(v) {
+  if (typeof v === 'number') return isFinite(v) ? v : 0;
+  const n = Number(String(v === null || v === undefined ? '' : v).trim().replace(',', '.'));
+  return isFinite(n) ? n : 0;
+}
+
+/** Добавляет расчётные колонки к таблице (по строкам выгрузки). */
+function applyCalc_(table, calc) {
+  if (!calc || !calc.length) return table;
+  const headers = table.headers.slice();
+  const idx = name => headers.indexOf(name);
+  // проверяем имена заранее: неизвестная колонка — ошибка с подсказкой, а не тихий 0
+  const check = (ast, upto) => {
+    if (ast.col !== undefined) {
+      const i = idx(ast.col);
+      if (i < 0 || i >= upto) throw new Error('calc: в отчёте нет колонки «' + ast.col + '». Есть: ' + headers.slice(0, upto).join(', '));
+    }
+    if (ast.a) check(ast.a, upto);
+    if (ast.b) check(ast.b, upto);
+  };
+  calc.forEach(m => {
+    if (idx(m.name) >= 0) throw new Error('calc: колонка «' + m.name + '» уже есть в отчёте — назовите метрику иначе');
+    check(m.ast, headers.length);
+    headers.push(m.name);
+  });
+  // got — уже посчитанные метрики строки: пустой результат (деление на ноль) остаётся пустым и дальше по цепочке
+  const ev = (ast, row, got) => {
+    if (ast.num !== undefined) return ast.num;
+    if (ast.col !== undefined) return ast.col in got ? got[ast.col] : calcNum_(row[idx(ast.col)]);
+    if (ast.op === 'neg') return -ev(ast.a, row, got);
+    const a = ev(ast.a, row, got), b = ev(ast.b, row, got);
+    return ast.op === '+' ? a + b : ast.op === '-' ? a - b : ast.op === '*' ? a * b : a / b;
+  };
+  const base = table.headers.length;
+  const rows = table.rows.map(r => {
+    const out = r.slice();
+    while (out.length < base) out.push('');
+    const got = {};
+    calc.forEach(m => {
+      const v = ev(m.ast, out, got);
+      got[m.name] = isFinite(v) ? v : NaN;
+      out.push(isFinite(v) ? Math.round(v * 1e6) / 1e6 : '');   // деление на ноль — пустая ячейка
+    });
     return out;
   });
   return Object.assign({}, table, { headers: headers, rows: rows });
