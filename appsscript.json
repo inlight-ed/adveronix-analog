@@ -33,7 +33,9 @@
   "urlFetchWhitelist": [
     "https://graph.facebook.com/",
     "https://business-api.tiktok.com/",
+    "https://sandbox-ads.tiktok.com/",
     "https://api.direct.yandex.com/",
+    "https://api-sandbox.direct.yandex.com/",
     "https://api-metrika.yandex.net/",
     "https://oauth.yandex.ru/",
     "https://searchconsole.googleapis.com/",

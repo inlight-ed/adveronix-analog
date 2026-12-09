@@ -427,6 +427,31 @@ test('Google Ads: запрос без {DATES} работает как раньш
   assert.strictEqual(env.sheets.Old.getLastRow(), 2);
 });
 
+test('Песочницы: sandbox=1 — Директ и TikTok идут на адреса песочниц; campaign_id — фильтр Директа; служебные ключи не уходят в API (v2.23)', () => {
+  const env = makeEnv(); env.load('Code.gs');
+  env.props.script.YANDEX_TOKEN = 'Y'; env.props.script.TIKTOK_TOKEN = 'T';
+  env.routes.push({ match: (u) => u.includes('direct.yandex.com'), reply: { code: 200, body: 'Date\tClicks\n2026-10-01\t5\n' } });
+  env.routes.push({ match: (u) => u.includes('report/integrated/get'), reply: { body: { code: 0, data: { list: [{ dimensions: { campaign_id: '1', stat_time_day: '2026-10-01 00:00:00' }, metrics: { spend: '1' } }], page_info: { total_page: 1 } } } } });
+  const direct = (extra) => env.run(`yandexDirect_({account:'', from:'2026-10-01', to:'2026-10-01', metrics:['Date','Clicks'], dims:[], level:'', extra:${json(extra)}})`);
+  const tiktok = (extra) => env.run(`tiktokAds_({account:'123', from:'2026-10-01', to:'2026-10-01', metrics:['spend'], dims:['campaign_id','stat_time_day'], level:'', extra:${json(extra)}})`);
+  direct({});
+  assert.ok(env.fetchLog.pop().url.startsWith('https://api.direct.yandex.com/json/v5/reports'));
+  direct({ sandbox: '1', campaign_id: '111, 222' });
+  const f = env.fetchLog.pop();
+  assert.ok(f.url.startsWith('https://api-sandbox.direct.yandex.com/json/v5/reports'), f.url);
+  assert.deepStrictEqual(JSON.parse(f.opts.payload).params.SelectionCriteria.Filter, [{ Field: 'CampaignId', Operator: 'IN', Values: ['111', '222'] }]);
+  assert.throws(() => direct({ campaign_id: 'abc' }), /campaign_id: номера кампаний/);
+  tiktok({});
+  assert.ok(env.fetchLog.pop().url.startsWith('https://business-api.tiktok.com/open_api/v1.3/report/integrated/get/'));
+  tiktok({ sandbox: 'true' });
+  const t = env.fetchLog.pop();
+  assert.ok(t.url.startsWith('https://sandbox-ads.tiktok.com/open_api/v1.3/report/integrated/get/'), t.url);
+  assert.ok(!/[?&]sandbox=/.test(t.url));                                   // служебный ключ не уходит в API
+  // в манифесте разрешены оба адреса песочниц
+  const m = JSON.parse(require('fs').readFileSync(require('path').join(__dirname, '..', 'appsscript.json'), 'utf8'));
+  ['https://api-sandbox.direct.yandex.com/', 'https://sandbox-ads.tiktok.com/'].forEach((h) => assert.ok(m.urlFetchWhitelist.includes(h), h));
+});
+
 test('Директ: ReportName детерминирован (хэш параметров), разные параметры — разные имена', () => {
   const env = makeEnv(); env.load('Code.gs');
   env.props.script.YANDEX_TOKEN = 'Y_TOKEN';
