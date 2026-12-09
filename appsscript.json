@@ -26,7 +26,8 @@
     "https://www.googleapis.com/auth/doubleclicksearch",
     "https://www.googleapis.com/auth/bigquery.readonly",
     "https://www.googleapis.com/auth/doubleclickbidmanager",
-    "https://www.googleapis.com/auth/dfareporting"
+    "https://www.googleapis.com/auth/dfareporting",
+    "https://www.googleapis.com/auth/userinfo.email"
   ],
   "urlFetchWhitelist": [
     "https://graph.facebook.com/",

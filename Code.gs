@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.12';
+const VERSION = '2.13';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -46,9 +46,9 @@ let RUN_ID = '';                          // метка прогона: один
 const HEADERS = [
   'Вкл', 'Источник', 'ID аккаунта / ресурса', 'Лист для данных', 'Период',
   'Уровень / тип отчёта', 'Разбивки (через запятую)', 'Метрики / поля (через запятую)',
-  'Доп. параметры (key=value; ...)', 'Статус', 'Обновлено', 'Строк'
+  'Доп. параметры (key=value; ...)', 'Статус', 'Обновлено', 'Строк', 'Чьи доступы (email; пусто — общие)'
 ];
-const COL = { ON: 1, SOURCE: 2, ACCOUNT: 3, SHEET: 4, PERIOD: 5, LEVEL: 6, DIMS: 7, METRICS: 8, EXTRA: 9, STATUS: 10, UPDATED: 11, ROWS: 12 };
+const COL = { ON: 1, SOURCE: 2, ACCOUNT: 3, SHEET: 4, PERIOD: 5, LEVEL: 6, DIMS: 7, METRICS: 8, EXTRA: 9, STATUS: 10, UPDATED: 11, ROWS: 12, OWNER: 13 };
 
 const TOKEN_KEYS = {
   META_TOKEN: 'Meta (Facebook / Instagram) — токен доступа',
@@ -112,6 +112,10 @@ function onOpen() {
       .addSeparator()
       .addItem('Статус подключений', 'oauthShowStatus')
       .addItem('Отключить…', 'oauthDisconnect'))
+    .addSubMenu(SpreadsheetApp.getUi().createMenu('👥 Команда')
+      .addItem('Назначить выделенные строки мне (мои доступы)', 'assignRowsToMe')
+      .addItem('Сделать выделенные строки общими', 'makeRowsShared')
+      .addItem('Кто я и чьи строки', 'showTeam'))
     .addItem('Настроить подключение к базе (JDBC)', 'setupJdbcProfile')
     .addItem('Курсы валют (перевод в ' + BASE_CURRENCY + ')', 'setupRatesSheet')
     .addItem('Настроить Telegram-алерты', 'setupTelegramAlerts')
@@ -163,19 +167,96 @@ function setupConfigSheet() {
       .setHelpText('Можно выбрать из списка, указать LAST_N_DAYS (например LAST_60_DAYS), дату 09-12-2026 или диапазон 01-12-2026:09-12-2026 (01-12-2026: — по вчера)').build());
   sh.getRange(2, COL.ACCOUNT, rows, 1).setNumberFormat('@');
 
-  const widths = [50, 140, 190, 130, 120, 200, 220, 330, 220, 260, 140, 70];
+  const widths = [50, 140, 190, 130, 120, 200, 220, 330, 220, 260, 140, 70, 220];
   widths.forEach((w, i) => sh.setColumnWidth(i + 1, w));
   ss.setActiveSheet(sh);
   toast_('Лист «' + CONFIG_SHEET + '» готов. Заполните строки и отметьте «Вкл».');
 }
 
+// ===================== КОМАНДА: личные и общие доступы =====================
+// Строка «Отчётов» с email в колонке «Чьи доступы» — личная: выполняется только от имени этого человека
+// (его триггером или его нажатием) и берёт его личные токены, затем общие. Пустая колонка — общая строка, как раньше.
+// Личные токены и входы OAuth лежат в свойствах пользователя — другие участники их не видят.
+// Ключи приложений OAuth (Client ID/Secret), Telegram и подключения JDBC — общие для команды.
+
+let TOKEN_SCOPE = 'shared';   // 'personal' — пока выполняется личная строка
+
+/** Email того, от чьего имени выполняется скрипт (при автообновлении — владелец триггера). */
+function me_() {
+  let e = '';
+  try { e = String(Session.getEffectiveUser().getEmail() || ''); } catch (ignore) {}
+  e = e.trim().toLowerCase();
+  if (!e) throw new Error('Не удалось узнать ваш email: подтвердите разрешения скрипта (меню «📊 Коннектор» → любой пункт).');
+  return e;
+}
+
+function rowOwner_(row) { return String(row[COL.OWNER - 1] || '').trim().toLowerCase(); }
+
+/** Хранилище токенов: личное (только для текущего пользователя) или общее для команды. */
+function store_(scope) {
+  return scope === 'personal' ? PropertiesService.getUserProperties() : PropertiesService.getScriptProperties();
+}
+
+/** Состояние прогона (докачка, ожидание отчётов, ошибки) — своё у каждого пользователя и его триггеров. */
+function runProps_() { return PropertiesService.getUserProperties(); }
+
+/** Спрашивает, куда сохранить: лично для себя или общий для команды. null — отмена. */
+function askScope_(what) {
+  const ui = SpreadsheetApp.getUi();
+  const r = ui.prompt(what + ': для кого?',
+    '1 — только для меня (личный: работает в строках с моим email в «Чьи доступы», другие его не видят)\n' +
+    '2 — общий для команды (строки без email в «Чьи доступы»)', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return null;
+  const v = r.getResponseText().trim();
+  if (v === '1') return 'personal';
+  if (v === '2') return 'shared';
+  ui.alert('Введите 1 или 2.');
+  return null;
+}
+
+function scopeTitle_(scope) { return scope === 'personal' ? 'личный' : 'общий'; }
+
+/** Меню: назначить выделенные строки «Отчётов» себе (личные доступы) или сделать общими. */
+function assignRowsToMe() { setRowsOwner_(me_()); }
+function makeRowsShared() { setRowsOwner_(''); }
+function setRowsOwner_(email) {
+  const sh = getConfigSheet_();
+  const active = SpreadsheetApp.getActiveSheet();
+  if (active.getName() !== CONFIG_SHEET) throw new Error('Выделите строки на листе «' + CONFIG_SHEET + '»');
+  const rg = active.getActiveRange();
+  const from = Math.max(2, rg.getRow()), to = rg.getRow() + rg.getNumRows() - 1;
+  if (to < from) throw new Error('Выделите строки с отчётами (не заголовок)');
+  sh.getRange(from, COL.OWNER, to - from + 1, 1).setValue(email);
+  toast_('Строки ' + from + '–' + to + ': ' + (email ? 'личные доступы ' + email : 'общие доступы'));
+}
+
+/** Меню: кто я, чьи строки и кто запускает общие строки по расписанию. */
+function showTeam() {
+  const sh = getConfigSheet_();
+  const last = sh.getLastRow();
+  const owners = {};
+  if (last >= 2) sh.getRange(2, 1, last - 1, HEADERS.length).getValues().forEach(r => {
+    if (!String(r[COL.SOURCE - 1]).trim()) return;
+    const o = rowOwner_(r) || '(общие)';
+    owners[o] = (owners[o] || 0) + 1;
+  });
+  const runner = PropertiesService.getScriptProperties().getProperty('SHARED_RUNNER') || '— (общие строки запускает любое автообновление)';
+  const mine = Object.keys(TOKEN_KEYS).filter(k => store_('personal').getProperty(k) || (TOKEN_PROVIDER[k] && loadOauthToken_(TOKEN_PROVIDER[k], 'personal')));
+  SpreadsheetApp.getUi().alert('Вы: ' + me_() + '\n\nСтрок по доступам:\n' +
+    Object.keys(owners).map(o => '  ' + o + ': ' + owners[o]).join('\n') +
+    '\n\nОбщие строки по расписанию запускает: ' + runner +
+    '\nВаши личные доступы: ' + (mine.length ? mine.map(k => TOKEN_KEYS[k].split(' — ')[0]).join(', ') : 'нет'));
+}
+
 function setTokens() {
   const ui = SpreadsheetApp.getUi();
-  const props = PropertiesService.getScriptProperties();
+  const scope = askScope_('Токены доступа');
+  if (!scope) return;
+  const props = store_(scope);
   const keys = Object.keys(TOKEN_KEYS);
   const list = keys.map((k, i) => (i + 1) + '. ' + TOKEN_KEYS[k] +
     (props.getProperty(k) ? '  [задан …' + props.getProperty(k).slice(-4) + ']' : '  [не задан]')).join('\n');
-  const pick = ui.prompt('Токены доступа',
+  const pick = ui.prompt('Токены доступа (' + scopeTitle_(scope) + ')',
     'Какой токен задать? Введите номер (0 — все по очереди).\n\n' + list, ui.ButtonSet.OK_CANCEL);
   if (pick.getSelectedButton() !== ui.Button.OK) return;
   const n = parseInt(pick.getResponseText(), 10);
@@ -191,7 +272,9 @@ function setTokens() {
     if (val === '-') props.deleteProperty(key);
     else if (val) props.setProperty(key, val);
   }
-  ui.alert('Готово. Токены хранятся в свойствах скрипта (в ячейках таблицы их не видно).');
+  ui.alert(scope === 'personal'
+    ? 'Готово. Личные токены видите только вы; они работают в строках с вашим email в «Чьи доступы».'
+    : 'Готово. Общие токены хранятся в свойствах скрипта (в ячейках их не видно) и работают в строках без email.');
 }
 
 function tiktokExchangeCode() {
@@ -200,6 +283,7 @@ function tiktokExchangeCode() {
     const r = ui.prompt(title, ui.ButtonSet.OK_CANCEL);
     return r.getSelectedButton() === ui.Button.OK ? r.getResponseText().trim() : null;
   };
+  const scope = askScope_('TikTok'); if (!scope) return;
   const appId = ask('TikTok: App ID приложения'); if (appId === null) return;
   const secret = ask('TikTok: Secret приложения'); if (secret === null) return;
   const authCode = ask('TikTok: auth_code (параметр из адреса после авторизации)'); if (authCode === null) return;
@@ -208,8 +292,8 @@ function tiktokExchangeCode() {
     payload: JSON.stringify({ app_id: appId, secret: secret, auth_code: authCode })
   });
   if (j.code !== 0) throw new Error('TikTok: ' + j.message + ' (code ' + j.code + ')');
-  PropertiesService.getScriptProperties().setProperty('TIKTOK_TOKEN', j.data.access_token);
-  ui.alert('Токен TikTok сохранён.\n\nДоступные рекламные кабинеты (advertiser_id):\n' +
+  store_(scope).setProperty('TIKTOK_TOKEN', j.data.access_token);
+  ui.alert('Токен TikTok сохранён (' + scopeTitle_(scope) + ').\n\nДоступные рекламные кабинеты (advertiser_id):\n' +
     ((j.data.advertiser_ids || []).join('\n') || '—'));
 }
 
@@ -273,16 +357,25 @@ function setupTelegramAlerts() {
 
 // ===================== ЗАПУСК =====================
 
-function refreshAll() {
-  runFrom_(2);
+function refreshAll(e) {
+  runFrom_(2, !!(e && e.triggerUid));   // e — событие триггера: автообновление
 }
 
-function runFrom_(startRow) {
+function runFrom_(startRow, auto) {
+  const props = runProps_();
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(10000)) { toast_('Уже идёт обновление — дождитесь окончания.'); return; }
+  if (!lock.tryLock(10000)) {
+    if (!auto) { toast_('Уже идёт обновление — дождитесь окончания.'); return; }
+    // автообновление другого участника ещё идёт — не пропускаем свой прогон, а пробуем позже
+    props.setProperty('RUN_AUTO', '1'); props.setProperty('RESUME_ROW', String(startRow));
+    deleteTriggersFor_('continueRefresh');
+    ScriptApp.newTrigger('continueRefresh').timeBased().after(5 * 60 * 1000).create();
+    return;
+  }
   try {
     startRun_(true);
-    PropertiesService.getScriptProperties().deleteProperty('PENDING_ROWS');   // новый прогон — с чистого листа
+    props.setProperty('RUN_AUTO', auto ? '1' : '0');
+    props.deleteProperty('PENDING_ROWS');   // новый прогон — с чистого листа
     runLocked_(startRow);
   } finally { lock.releaseLock(); }
 }
@@ -290,11 +383,15 @@ function runFrom_(startRow) {
 /** Продолжение после паузы или жёсткого обрыва (вызывается временным триггером). */
 function continueRefresh() {
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(10000)) return;   // активный прогон сам управляет цепочкой
+  if (!lock.tryLock(10000)) {   // занято (например, прогоном другого участника) — продолжим свой чуть позже
+    deleteTriggersFor_('continueRefresh');
+    ScriptApp.newTrigger('continueRefresh').timeBased().after(2 * 60 * 1000).create();
+    return;
+  }
   try {
     deleteTriggersFor_('continueRefresh');
     startRun_(false);   // докачка продолжает тот же прогон
-    const props = PropertiesService.getScriptProperties();
+    const props = runProps_();
     const resume = props.getProperty('RESUME_ROW');
     if (resume) runLocked_(Number(resume));
     else runLocked_(2, pendingRows_());   // перепроверка строк, ждущих отчёт площадки (⏳)
@@ -302,13 +399,24 @@ function continueRefresh() {
 }
 
 function pendingRows_() {
-  try { return JSON.parse(PropertiesService.getScriptProperties().getProperty('PENDING_ROWS') || '[]'); } catch (e) { return []; }
+  try { return JSON.parse(runProps_().getProperty('PENDING_ROWS') || '[]'); } catch (e) { return []; }
 }
 
 /** onlyRows — перепроверить только эти строки (ждущие отчёт); иначе все строки начиная со startRow. */
+/** Чьи строки выполняет этот прогон: свои личные + общие (общие по расписанию — только у SHARED_RUNNER). */
+function rowIsMine_(row, me, auto) {
+  const owner = rowOwner_(row);
+  if (owner) return owner === me;
+  if (!auto) return true;
+  const runner = PropertiesService.getScriptProperties().getProperty('SHARED_RUNNER');
+  return !runner || runner === me;
+}
+
 function runLocked_(startRow, onlyRows) {
   RUN_DEADLINE = Date.now() + MAX_RUNTIME_MS;
-  const props = PropertiesService.getScriptProperties();
+  const props = runProps_();
+  const me = me_();
+  const auto = props.getProperty('RUN_AUTO') === '1';
   let pending = pendingRows_();
 
   // «Сторож»: если Google убьёт выполнение жёстко, триггер поднимет цепочку
@@ -337,6 +445,7 @@ function runLocked_(startRow, onlyRows) {
     const r = rows[k];
     const row = sh.getRange(r, 1, 1, HEADERS.length).getValues()[0];
     if (row[COL.ON - 1] !== true || !String(row[COL.SOURCE - 1]).trim()) continue;
+    if (!rowIsMine_(row, me, auto)) continue;   // чужая личная строка — её выполнит владелец
     if (RUN_DEADLINE - Date.now() < ROW_TIME_RESERVE_MS) { pause(k); return; }
     props.setProperty('RESUME_ROW', String(r));   // маркер ДО запуска строки
     const res = runRow_(sh, r, row);
@@ -375,7 +484,7 @@ function runLocked_(startRow, onlyRows) {
 
 /** Новая метка прогона (fresh) или продолжение прежней. */
 function startRun_(fresh) {
-  const props = PropertiesService.getScriptProperties();
+  const props = runProps_();
   RUN_ID = (!fresh && props.getProperty('RUN_ID')) || Utilities.getUuid();
   props.setProperty('RUN_ID', RUN_ID);
   if (fresh) {   // забытые задания асинхронных отчётов (параметры строки поменялись) — удаляем через сутки
@@ -390,7 +499,7 @@ function startRun_(fresh) {
 }
 
 function scheduleResume_(r) {
-  const props = PropertiesService.getScriptProperties();
+  const props = runProps_();
   props.setProperty('RESUME_ROW', String(r));
   deleteTriggersFor_('continueRefresh');
   ScriptApp.newTrigger('continueRefresh').timeBased().after(60 * 1000).create();
@@ -408,8 +517,10 @@ function refreshSelected() {
   try {
     RUN_DEADLINE = Date.now() + MAX_RUNTIME_MS;
     // повтор после ⏸ продолжает прежний прогон (тот же офлайн-отчёт Директа), иначе — новый
-    startRun_(!PropertiesService.getScriptProperties().getProperty('ATT_' + r));
+    startRun_(!runProps_().getProperty('ATT_' + r));
     const row = sh.getRange(r, 1, 1, HEADERS.length).getValues()[0];
+    const owner = rowOwner_(row);
+    if (owner && owner !== me_()) throw new Error('Это личная строка ' + owner + ' — её обновляет владелец (его доступы). Чтобы сделать её общей, очистите «Чьи доступы».');
     let res = runRow_(sh, r, row, true);   // при нехватке времени статус ⏸ попросит повторить вручную
     // отчёт DV360/CM360 ещё формируется — подождём его в этом же запуске, пока есть время
     while (res === 'PENDING' && RUN_DEADLINE - Date.now() > ROW_TIME_RESERVE_MS + ASYNC_POLL_MS) {
@@ -421,7 +532,8 @@ function refreshSelected() {
 
 /** Возвращает null (ок), 'RESUME' (нужна докачка) или {error}. */
 function runRow_(sh, r, row, manual) {
-  const props = PropertiesService.getScriptProperties();
+  const props = runProps_();
+  TOKEN_SCOPE = rowOwner_(row) ? 'personal' : 'shared';   // личная строка — сначала личные токены
   const attKey = 'ATT_' + r;
   const attempts = Number(props.getProperty(attKey) || 0) + 1;
   props.setProperty(attKey, String(attempts));
@@ -1823,20 +1935,27 @@ function enableDailyTrigger() {
   if (isNaN(hour) || hour < 0 || hour > 23) hour = 6;
   deleteTriggersFor_('refreshAll');
   ScriptApp.newTrigger('refreshAll').timeBased().everyDays(1).atHour(hour).create();
-  ui.alert('Готово: все включённые отчёты будут обновляться каждый день около ' + hour + ':00.\n\n' +
-    'Важно: час — в часовом поясе ПРОЕКТА Apps Script (манифест). Проверьте, что он совпадает с поясом таблицы.\n' +
-    'Триггер работает от имени того, кто его создал — для команды ставьте под сервисным аккаунтом.');
+  // общие строки по расписанию запускает один участник — первый включивший автообновление
+  const sp = PropertiesService.getScriptProperties();
+  const me = me_();
+  if (!sp.getProperty('SHARED_RUNNER')) sp.setProperty('SHARED_RUNNER', me);
+  const runner = sp.getProperty('SHARED_RUNNER');
+  ui.alert('Готово: ваше автообновление — каждый день около ' + hour + ':00.\n\n' +
+    'Оно выполняет строки с вашим email в «Чьи доступы»' + (runner === me ? ' и общие строки (без email).' : '. Общие строки запускает ' + runner + '.') + '\n\n' +
+    'Час — в часовом поясе ПРОЕКТА Apps Script (манифест). Проверьте, что он совпадает с поясом таблицы.');
 }
 
 function disableTriggers() {
   deleteTriggersFor_('refreshAll');
   deleteTriggersFor_('continueRefresh');
-  const props = PropertiesService.getScriptProperties();
+  const sp = PropertiesService.getScriptProperties();
+  if (sp.getProperty('SHARED_RUNNER') === me_()) sp.deleteProperty('SHARED_RUNNER');   // общие строки теперь запустит другой
+  const props = runProps_();
   props.deleteProperty('RESUME_ROW');
   props.deleteProperty('PENDING_ROWS');
   props.deleteProperty('RUN_ERRORS');
   clearAttempts_();
-  SpreadsheetApp.getUi().alert('Автообновление выключено.');
+  SpreadsheetApp.getUi().alert('Ваше автообновление выключено (триггеры других участников не затронуты).');
 }
 
 function deleteTriggersFor_(fn) {
@@ -1852,7 +1971,7 @@ function checkTime_() {
 }
 
 function pushError_(msg) {
-  const props = PropertiesService.getScriptProperties();
+  const props = runProps_();
   let arr = [];
   try { arr = JSON.parse(props.getProperty('RUN_ERRORS') || '[]'); } catch (ignore) {}
   arr.push(String(msg).slice(0, 400));
@@ -1860,7 +1979,7 @@ function pushError_(msg) {
 }
 
 function flushErrors_() {
-  const props = PropertiesService.getScriptProperties();
+  const props = runProps_();
   const raw = props.getProperty('RUN_ERRORS');
   props.deleteProperty('RUN_ERRORS');
   if (!raw) return;
@@ -1871,7 +1990,7 @@ function flushErrors_() {
 }
 
 function clearAttempts_() {
-  const props = PropertiesService.getScriptProperties();
+  const props = runProps_();
   props.getKeys().forEach(k => { if (k.indexOf('ATT_') === 0) props.deleteProperty(k); });
 }
 
@@ -1963,21 +2082,22 @@ function getOauthApp_(pid) {
   try { const a = raw ? JSON.parse(raw) : null; return a && a.id && a.secret ? a : null; } catch (e) { return null; }
 }
 
-function loadOauthToken_(pid) {
-  const raw = PropertiesService.getScriptProperties().getProperty('OAUTH_' + pid.toUpperCase());
+function loadOauthToken_(pid, scope) {
+  const raw = store_(scope || 'shared').getProperty('OAUTH_' + pid.toUpperCase());
   try { return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
 }
 
-function saveOauthToken_(pid, tok) {
-  PropertiesService.getScriptProperties().setProperty('OAUTH_' + pid.toUpperCase(), JSON.stringify(tok));
+function saveOauthToken_(pid, tok, scope) {
+  store_(scope || 'shared').setProperty('OAUTH_' + pid.toUpperCase(), JSON.stringify(tok));
 }
 
 /** Актуальный токен провайдера или null, если вход через OAuth не выполнялся. Продлевает заранее. */
 const OAUTH_WARNED = {};
 
-function getOauthToken_(pid) {
+function getOauthToken_(pid, scope) {
+  scope = scope || 'shared';
   const p = OAUTH[pid];
-  let tok = loadOauthToken_(pid);
+  let tok = loadOauthToken_(pid, scope);
   if (!p || !tok || !tok.accessToken) return null;
   const left = tok.expiresAt ? tok.expiresAt - Date.now() : Infinity;
   if (left < p.refreshBeforeMs) {
@@ -1988,14 +2108,14 @@ function getOauthToken_(pid) {
     }
     if (fresh) {
       fresh.refreshToken = fresh.refreshToken || tok.refreshToken;
-      saveOauthToken_(pid, fresh);
+      saveOauthToken_(pid, fresh, scope);
       tok = fresh;
     } else if (left <= 0) {
-      throw new Error('Вход через OAuth («' + p.title + '») истёк. Меню «📊 Коннектор» → «Вход через OAuth» → войдите заново.');
-    } else if (!OAUTH_WARNED[pid]) {
+      throw new Error('Вход через OAuth («' + p.title + '», ' + scopeTitle_(scope) + ') истёк. Меню «📊 Коннектор» → «Вход через OAuth» → войдите заново.');
+    } else if (!OAUTH_WARNED[pid + scope]) {
       // токен ещё работает, но продлить не удалось — предупреждаем заранее (один раз за запуск)
-      OAUTH_WARNED[pid] = true;
-      pushError_('⚠ OAuth «' + p.title + '»: продление не удалось, токен истекает через ' +
+      OAUTH_WARNED[pid + scope] = true;
+      pushError_('⚠ OAuth «' + p.title + '» (' + scopeTitle_(scope) + '): продление не удалось, токен истекает через ' +
         Math.ceil(left / 864e5) + ' дн. — войдите заново: «📊 Коннектор» → «Вход через OAuth».');
     }
   }
@@ -2009,6 +2129,8 @@ function oauthLoginTiktok() { oauthLogin_('tiktok'); }
 function oauthLogin_(pid) {
   const ui = SpreadsheetApp.getUi();
   const p = OAUTH[pid];
+  const scope = askScope_('Вход ' + p.title);
+  if (!scope) return;
   let app = getOauthApp_(pid);
   if (!app) {
     const a = ui.prompt(p.title + ': Client ID', p.appHelp + '\n\nRedirect URI, который нужно указать в приложении:\n' +
@@ -2021,7 +2143,8 @@ function oauthLogin_(pid) {
     PropertiesService.getScriptProperties().setProperty('OAUTH_' + pid.toUpperCase() + '_APP', JSON.stringify({ id: id, secret: secret }));
     app = { id: id, secret: secret };
   }
-  const state = ScriptApp.newStateToken().withMethod('oauthCallback').withArgument('provider', pid).withTimeout(900).createToken();
+  const state = ScriptApp.newStateToken().withMethod('oauthCallback').withArgument('provider', pid)
+    .withArgument('scope', scope).withTimeout(900).createToken();
   const url = p.authorizeUrl(app, oauthRedirectUri_(), state);
   const html = HtmlService.createHtmlOutput(
     '<div style="font:14px Arial,sans-serif;padding:8px"><p>1. Откройте окно авторизации и подтвердите доступ.</p>' +
@@ -2046,8 +2169,10 @@ function oauthCallback(e) {
     const app = getOauthApp_(prm.provider);
     if (!app) throw new Error('Не заданы Client ID / Secret приложения');
     secrets.push(app.secret, code);
-    saveOauthToken_(prm.provider, p.exchange(app, oauthRedirectUri_(), code));
-    return page('Готово', 'Подключено: ' + p.title + '. Закройте это окно и вернитесь в таблицу.');
+    // callback выполняется от имени того, кто вошёл, — личный токен попадает в его свойства
+    const scope = prm.scope === 'personal' ? 'personal' : 'shared';
+    saveOauthToken_(prm.provider, p.exchange(app, oauthRedirectUri_(), code), scope);
+    return page('Готово', 'Подключено (' + scopeTitle_(scope) + '): ' + p.title + '. Закройте это окно и вернитесь в таблицу.');
   } catch (err) {
     let msg = String(err && err.message || err);
     secrets.forEach(x => { if (x) msg = msg.split(x).join('***'); });
@@ -2056,11 +2181,13 @@ function oauthCallback(e) {
 }
 
 function oauthShowStatus() {
+  const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
+  const one = tok => tok ? '✓' + (tok.expiresAt ? ' до ' + showDate_(Utilities.formatDate(new Date(tok.expiresAt), tz, 'yyyy-MM-dd')) : '') +
+    (tok.advertiserIds && tok.advertiserIds.length ? ' (кабинеты: ' + tok.advertiserIds.join(', ') + ')' : '') : '—';
   const lines = Object.keys(OAUTH).map(pid => {
-    const tok = loadOauthToken_(pid), app = getOauthApp_(pid);
-    const state = tok ? '✓ подключено' + (tok.expiresAt ? ' (до ' + Utilities.formatDate(new Date(tok.expiresAt), SpreadsheetApp.getActive().getSpreadsheetTimeZone(), 'yyyy-MM-dd') + ')' : '') : '— не подключено';
-    const ids = tok && tok.advertiserIds && tok.advertiserIds.length ? '\n    кабинеты: ' + tok.advertiserIds.join(', ') : '';
-    return OAUTH[pid].title + ': ' + state + (app ? '' : ' (ключи приложения не заданы)') + ids;
+    const app = getOauthApp_(pid);
+    return OAUTH[pid].title + (app ? '' : ' (ключи приложения не заданы)') +
+      '\n    лично вы: ' + one(loadOauthToken_(pid, 'personal')) + '   общий: ' + one(loadOauthToken_(pid, 'shared'));
   });
   SpreadsheetApp.getUi().alert('Вход через OAuth\n\n' + lines.join('\n') + '\n\nRedirect URI:\n' + oauthRedirectUri_());
 }
@@ -2071,12 +2198,13 @@ function oauthDisconnect() {
   if (r.getSelectedButton() !== ui.Button.OK) return;
   const pid = r.getResponseText().trim().toLowerCase();
   if (!OAUTH[pid]) { ui.alert('Неизвестный провайдер: ' + pid); return; }
-  const props = PropertiesService.getScriptProperties();
-  props.deleteProperty('OAUTH_' + pid.toUpperCase());
-  if (ui.alert('Также удалить ключи приложения (Client ID / Secret)?', ui.ButtonSet.YES_NO) === ui.Button.YES) {
-    props.deleteProperty('OAUTH_' + pid.toUpperCase() + '_APP');
+  const scope = askScope_('Отключить ' + OAUTH[pid].title);
+  if (!scope) return;
+  store_(scope).deleteProperty('OAUTH_' + pid.toUpperCase());
+  if (scope === 'shared' && ui.alert('Также удалить ключи приложения (Client ID / Secret)?', ui.ButtonSet.YES_NO) === ui.Button.YES) {
+    PropertiesService.getScriptProperties().deleteProperty('OAUTH_' + pid.toUpperCase() + '_APP');
   }
-  ui.alert('Отключено: ' + OAUTH[pid].title);
+  ui.alert('Отключено (' + scopeTitle_(scope) + '): ' + OAUTH[pid].title);
 }
 
 // ===================== ВСПОМОГАТЕЛЬНОЕ =====================
@@ -2087,13 +2215,18 @@ function getConfigSheet_() {
   return sh;
 }
 
+/** Токен площадки: личная строка — личный (OAuth, затем ручной), потом общий; общая строка — только общий. */
 function getToken_(key) {
   const provider = TOKEN_PROVIDER[key];
-  const viaOauth = provider ? getOauthToken_(provider) : null;   // OAuth приоритетнее ручного токена
-  if (viaOauth) return viaOauth;
-  const t = PropertiesService.getScriptProperties().getProperty(key);
-  if (!t) throw new Error('Не задан ' + TOKEN_KEYS[key] + '. Меню «📊 Коннектор» → «Вход через OAuth» или «Ввести токены доступа».');
-  return t;
+  const scopes = TOKEN_SCOPE === 'personal' ? ['personal', 'shared'] : ['shared'];
+  for (const scope of scopes) {
+    const viaOauth = provider ? getOauthToken_(provider, scope) : null;   // OAuth приоритетнее ручного токена
+    if (viaOauth) return viaOauth;
+    const t = store_(scope).getProperty(key);
+    if (t) return t;
+  }
+  throw new Error('Не задан ' + TOKEN_KEYS[key] + (TOKEN_SCOPE === 'personal' ? ' (ни личный, ни общий)' : ' (общий)') +
+    '. Меню «📊 Коннектор» → «Вход через OAuth» или «Ввести токены доступа».');
 }
 
 function fetchJson_(url, options) {

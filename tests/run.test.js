@@ -51,7 +51,7 @@ class Sheet {
 }
 
 function makeEnv(extraGlobals = {}) {
-  const props = { script: {}, user: {}, doc: {} };
+  const props = { script: {}, user: {}, doc: {}, users: {} };
   const mkProps = (store) => ({
     getProperty: (k) => (k in store ? store[k] : null),
     setProperty: (k, v) => { store[k] = String(v); },
@@ -86,6 +86,8 @@ function makeEnv(extraGlobals = {}) {
       computeDigest: (alg, str) => Array.from(crypto.createHash(alg).update(str, 'utf8').digest()).map((b) => (b > 127 ? b - 256 : b))
     },
     PropertiesService: { getScriptProperties: () => mkProps(props.script), getUserProperties: () => mkProps(props.user) },
+    userEmail: 'owner@example.com',
+    Session: { getEffectiveUser: () => ({ getEmail: () => env.userEmail }), getScriptTimeZone: () => 'UTC' },
     SpreadsheetApp: {
       getActive: () => Object.assign(ss, { toast() {} }),
       ProtectionType: { SHEET: 'SHEET' },
@@ -126,6 +128,9 @@ function makeEnv(extraGlobals = {}) {
     AnalyticsData: undefined
   };
   ui.answers = [];
+  // другой участник команды: свои свойства пользователя и свой email (а также свои триггеры)
+  props.users['owner@example.com'] = props.user;
+  env.asUser = (email) => { env.userEmail = email; props.user = props.users[email] = props.users[email] || {}; env.props = props; };
   Object.assign(env, extraGlobals);
   const ctx = vm.createContext(env);
   env.load = (file) => vm.runInContext(fs.readFileSync(path.join(ROOT, file), 'utf8'), ctx, { filename: file });
@@ -243,22 +248,24 @@ function setApp(env, pid, id, secret) { env.props.script['OAUTH_' + pid.toUpperC
 
 test('OAuth: вход запрашивает ключи, показывает Redirect URI, создаёт state-токен и диалог со ссылкой', () => {
   const env = makeEnv(); env.load('Code.gs');
-  env.ui.answers.push('yid123', 'ysecret12345');
+  env.ui.answers.push('2', 'yid123', 'ysecret12345');                      // 2 — общий для команды
   env.run('oauthLoginYandex()');
-  assert.ok(env.ui.prompts[0].text.includes('https://script.google.com/macros/d/SCRIPT123/usercallback'));
+  assert.ok(/для кого/.test(env.ui.prompts[0].title));
+  assert.ok(env.ui.prompts[1].text.includes('https://script.google.com/macros/d/SCRIPT123/usercallback'));
   assert.deepStrictEqual(JSON.parse(env.props.script.OAUTH_YANDEX_APP), { id: 'yid123', secret: 'ysecret12345' });
   const dlg = env.ui.dialogs[0].html;
   assert.ok(dlg.includes('https://oauth.yandex.ru/authorize?') && dlg.includes('client_id=yid123') && dlg.includes('state=STATE_1'));
-  assert.deepStrictEqual([env.stateTokens[0].method, env.stateTokens[0].args.provider, env.stateTokens[0].timeout], ['oauthCallback', 'yandex', 900]);
+  assert.deepStrictEqual([env.stateTokens[0].method, env.stateTokens[0].args.provider, env.stateTokens[0].args.scope, env.stateTokens[0].timeout], ['oauthCallback', 'yandex', 'shared', 900]);
   // повторный вход ключи уже не спрашивает; Meta и TikTok строят свои URL
   setApp(env, 'meta', 'mid', 'msecret1234'); setApp(env, 'tiktok', 'ttid', 'ttsecret1234');
-  env.run('oauthLoginMeta()'); env.run('oauthLoginTiktok()');
-  assert.strictEqual(env.ui.prompts.length, 2);
+  env.ui.answers.push('2', '1'); env.run('oauthLoginMeta()'); env.run('oauthLoginTiktok()');
+  assert.strictEqual(env.ui.prompts.length, 5);                               // только вопросы «для кого», ключи уже есть
+  assert.strictEqual(env.stateTokens[2].args.scope, 'personal');
   assert.ok(env.ui.dialogs[1].html.includes('facebook.com') && env.ui.dialogs[1].html.includes('scope=ads_read'));
   assert.ok(env.ui.dialogs[2].html.includes('business-api.tiktok.com%2Fportal') === false && env.ui.dialogs[2].html.includes('/portal/auth?app_id=ttid'));
   // отмена и неверный формат ключей ничего не сохраняют
   const env2 = makeEnv(); env2.load('Code.gs');
-  env2.ui.answers.push('bad id!', 'ysecret12345'); env2.run('oauthLoginYandex()');
+  env2.ui.answers.push('2', 'bad id!', 'ysecret12345'); env2.run('oauthLoginYandex()');
   assert.strictEqual(env2.props.script.OAUTH_YANDEX_APP, undefined);
   env2.ui.answers.push(null); env2.run('oauthLoginYandex()');
   assert.strictEqual(env2.ui.dialogs.length, 0);
@@ -349,8 +356,8 @@ test('Статус и отключение OAuth', () => {
   env.props.script.OAUTH_YANDEX = json({ accessToken: 'AT', refreshToken: 'RT', expiresAt: Date.now() + 864e5 });
   env.run('oauthShowStatus()');
   const text = env.ui.alerts[0];
-  assert.ok(text.includes('✓ подключено') && text.includes('usercallback') && !text.includes('YA_SECRET_1') && !text.includes('AT'.repeat(3)));
-  env.ui.answers.push('yandex'); env.run('oauthDisconnect()');
+  assert.ok(text.includes('общий: ✓') && text.includes('лично вы: —') && text.includes('usercallback') && !text.includes('YA_SECRET_1') && !text.includes('AT'.repeat(3)));
+  env.ui.answers.push('yandex', '2'); env.run('oauthDisconnect()');
   assert.strictEqual(env.props.script.OAUTH_YANDEX, undefined); assert.strictEqual(env.props.script.OAUTH_YANDEX_APP, undefined);
   env.ui.answers.push('nope'); env.run('oauthDisconnect()');
   assert.ok(env.ui.alerts.some((a) => a.includes('Неизвестный провайдер')));
@@ -580,17 +587,17 @@ test('Докачка: TIME_BUDGET → продолжение через триг
   cfg.data[2] = [true, 'GA4', '2', 'B', 'LAST_3_DAYS', '', 'date', 'sessions', '', '', '', ''];
   env.run('refreshAll()');
   assert.ok(/^⏸ .*попытка 2/.test(cfg.data[1][9]), cfg.data[1][9]);
-  assert.strictEqual(env.props.script.RESUME_ROW, '2');
+  assert.strictEqual(env.props.user.RESUME_ROW, '2');
   assert.deepStrictEqual(env.triggers.map((t) => t.getHandlerFunction()), ['continueRefresh']);
   assert.strictEqual(cfg.data[2][9], '');                                     // до строки 3 не дошли
-  const runId = env.props.script.RUN_ID;
+  const runId = env.props.user.RUN_ID;
   env.run('continueRefresh()');
-  assert.strictEqual(env.props.script.RUN_ID, runId);                        // тот же прогон
+  assert.strictEqual(env.props.user.RUN_ID, runId);                        // тот же прогон
   assert.ok(/^❌ Не уложился в лимит времени за 2 попытки/.test(cfg.data[1][9]), cfg.data[1][9]);
   assert.ok(/^✅ OK/.test(cfg.data[2][9]));
   assert.strictEqual(env.triggers.length, 0);
-  assert.ok(!('RESUME_ROW' in env.props.script));
-  assert.ok(!Object.keys(env.props.script).some((k) => k.startsWith('ATT_')));
+  assert.ok(!('RESUME_ROW' in env.props.user));
+  assert.ok(!Object.keys(env.props.user).some((k) => k.startsWith('ATT_')));
 });
 
 test('TikTok: период режется на куски по 30 дней, страницы перебираются', () => {
@@ -639,7 +646,7 @@ test('Ошибки прогона уходят одной сводкой в Tele
   assert.strictEqual(tg.length, 1);
   assert.strictEqual(tg[0].opts.payload.chat_id, '-100');
   assert.ok(/проблем 2/.test(tg[0].opts.payload.text) && /Строка 2 \[GA4 → A\]: PERMISSION_DENIED/.test(tg[0].opts.payload.text));
-  assert.ok(!('RUN_ERRORS' in env.props.script));
+  assert.ok(!('RUN_ERRORS' in env.props.user));
 });
 
 test('OAuth: продление не удалось, но токен ещё жив → работает и предупреждает один раз', () => {
@@ -650,7 +657,7 @@ test('OAuth: продление не удалось, но токен ещё жи
   env.console = { log() {}, error() {}, warn() {} };
   assert.strictEqual(env.run(`getToken_('YANDEX_TOKEN')`), 'OLD');
   assert.strictEqual(env.run(`getToken_('YANDEX_TOKEN')`), 'OLD');
-  const errs = JSON.parse(env.props.script.RUN_ERRORS);
+  const errs = JSON.parse(env.props.user.RUN_ERRORS);
   assert.strictEqual(errs.length, 1);
   assert.ok(/истекает через 10 дн/.test(errs[0]));
 });
@@ -831,12 +838,12 @@ test('Typeform: ответы по ref, since/until, пагинация before, �
 test('Токены: меню спрашивает номер и меняет только выбранный токен', () => {
   const env = makeEnv(); env.load('Code.gs');
   env.props.script.META_TOKEN = 'KEEP';
-  env.ui.answers.push('4', 'AF_TOKEN');   // 4 = APPSFLYER_TOKEN
+  env.ui.answers.push('2', '4', 'AF_TOKEN');   // 2 — общий, 4 = APPSFLYER_TOKEN
   env.run('setTokens()');
   assert.strictEqual(env.props.script.APPSFLYER_TOKEN, 'AF_TOKEN');
   assert.strictEqual(env.props.script.META_TOKEN, 'KEEP');
-  assert.ok(/4\. AppsFlyer/.test(env.ui.prompts[0].text) && /\[задан …KEEP\]/.test(env.ui.prompts[0].text));
-  env.ui.answers.push('99');
+  assert.ok(/4\. AppsFlyer/.test(env.ui.prompts[1].text) && /\[задан …KEEP\]/.test(env.ui.prompts[1].text));
+  env.ui.answers.push('2', '99');
   env.run('setTokens()');
   assert.ok(/Не понял номер/.test(env.ui.alerts[env.ui.alerts.length - 1]));
 });
@@ -1049,11 +1056,11 @@ test('Ожидание отчёта: строка «⏳» не держит пр
   env.run('refreshAll()');
   assert.ok(/^⏳ Площадка формирует отчёт/.test(cfg.data[1][9]), cfg.data[1][9]);
   assert.ok(/^✅ OK/.test(cfg.data[2][9]));                                   // следующая строка выполнена
-  assert.strictEqual(env.props.script.PENDING_ROWS, '[2]');
-  assert.ok(!('RESUME_ROW' in env.props.script) && !('ATT_2' in env.props.script));
+  assert.strictEqual(env.props.user.PENDING_ROWS, '[2]');
+  assert.ok(!('RESUME_ROW' in env.props.user) && !('ATT_2' in env.props.user));
   assert.deepStrictEqual(env.triggers.map((t) => t.getHandlerFunction()), ['continueRefresh']);
   env.run('continueRefresh()');                                              // всё ещё не готов — ждём дальше
-  assert.strictEqual(env.props.script.PENDING_ROWS, '[2]');
+  assert.strictEqual(env.props.user.PENDING_ROWS, '[2]');
   const gaCalls = env.sheets.GA4.writes.length;
   env.routes.find((r) => r.match('https://doubleclickbidmanager.googleapis.com/v2/queries/777/reports/888', {})).reply =
     { body: { metadata: { status: { state: 'DONE' }, googleCloudStoragePath: 'https://storage.googleapis.com/x.csv' } } };
@@ -1062,7 +1069,7 @@ test('Ожидание отчёта: строка «⏳» не держит пр
   assert.strictEqual(env.sheets.DV.getLastRow(), 3);
   assert.strictEqual(env.sheets.GA4.writes.length, gaCalls);                // GA4 при перепроверке не перезапускался
   assert.strictEqual(st.created, 1);                                         // задание создано один раз
-  assert.ok(!('PENDING_ROWS' in env.props.script));
+  assert.ok(!('PENDING_ROWS' in env.props.user));
   assert.strictEqual(env.triggers.length, 0);
 });
 
@@ -1080,11 +1087,11 @@ test('Ожидание отчёта: предел 90 минут → ошибка
   e2.AnalyticsData.Properties.runReport = () => { throw new Error('TIME_BUDGET'); };
   cfg.data[1] = [true, 'GA4', '1', 'A', 'LAST_3_DAYS', '', 'date', 'sessions', '', 'OLD', '', ''];
   cfg.data[2] = [true, 'GA4', '2', 'B', 'LAST_3_DAYS', '', 'date', 'sessions', '', '', '', ''];
-  e2.props.script.PENDING_ROWS = '[3]';
+  e2.props.user.PENDING_ROWS = '[3]';
   e2.run('continueRefresh()');                                               // перепроверка только строки 3
   assert.strictEqual(cfg.data[1][9], 'OLD');                                 // строка 2 не запускалась
-  assert.strictEqual(e2.props.script.PENDING_ROWS, '[3]');
-  assert.ok(!('RESUME_ROW' in e2.props.script));
+  assert.strictEqual(e2.props.user.PENDING_ROWS, '[3]');
+  assert.ok(!('RESUME_ROW' in e2.props.user));
 });
 
 const CM_CSV = 'Campaign Manager 360 Report\nReport Name,gs_x\nDate Range,2026-10-01 - 2026-10-02\n\nReport Fields\n' +
@@ -1137,7 +1144,7 @@ test('Параллельно: все отчёты заказываются в п
   assert.ok(created[1] < firstDownload);                                    // второй отчёт заказан до того, как готов первый
   assert.ok(/^✅ OK/.test(cfg.data[1][9]) && /^✅ OK/.test(cfg.data[2][9]) && /^✅ OK/.test(cfg.data[3][9]), cfg.data.map((r) => r[9]).join(' | '));
   assert.strictEqual(env.triggers.length, 0);                               // всё забрано в этом же запуске
-  assert.ok(!('PENDING_ROWS' in env.props.script));
+  assert.ok(!('PENDING_ROWS' in env.props.user));
 });
 
 test('CM360: synchronous=true — небольшой отчёт готов сразу, без ожидания', () => {
@@ -1522,6 +1529,101 @@ test('calc: служебный параметр (в API не уходит), сч
   assert.deepStrictEqual(sh.data[0], ['date', 'sessions', 'totalRevenue', 'fx_currency', 'fx_rate', 'rps']);
   assert.deepStrictEqual(sh.data[1].slice(1), [10, 50, 'KZT', 500, 5]);    // выручка уже в USD: 50 $ / 10 сессий
   assert.strictEqual(sh.getLastRow(), 2);
+});
+
+// ---------- v2.13: команда — личные и общие доступы ----------
+function teamEnv() {
+  const env = makeEnv(); env.load('Code.gs');
+  const cfg = env.sheets['Отчёты'] = new Sheet('Отчёты');
+  cfg.data[0] = ['Вкл'];
+  const auth = [];
+  env.routes.push({ match: (u) => u.includes('graph.facebook.com') && u.includes('/insights'), reply: (u, o) => { auth.push(o.headers.Authorization); return { body: { data: [{ date_start: iso(-1), spend: '5' }] } }; } });
+  env.props.script.META_TOKEN = 'SHARED';                                      // общий токен команды
+  return { env, cfg, auth };
+}
+const metaRow = (sheet, owner) => [true, 'META', 'act_1', sheet, 'YESTERDAY', 'campaign', '', 'spend', '', '', '', '', owner];
+
+test('Команда: личная строка выполняется только у владельца и с его токеном; общая — только с общим', () => {
+  const { env, cfg, auth } = teamEnv();
+  cfg.data[1] = metaRow('Общая', '');
+  cfg.data[2] = metaRow('Анна', 'anna@example.com');
+  env.asUser('anna@example.com'); env.props.user.META_TOKEN = 'ANNA';       // личный токен Анны
+  env.asUser('owner@example.com'); env.props.user.META_TOKEN = 'OWNER';     // у владельца тоже есть личный — в общей строке не используется
+  env.run('refreshAll()');
+  assert.deepStrictEqual(auth, ['Bearer SHARED']);                           // строку Анны владелец не трогает
+  assert.ok(/^✅ OK/.test(cfg.data[1][9]) && cfg.data[2][9] === '');
+  env.asUser('anna@example.com');
+  env.run('refreshAll()');                                                   // вручную: общие + свои
+  assert.deepStrictEqual(auth.slice(1), ['Bearer SHARED', 'Bearer ANNA']);
+  assert.ok(/^✅ OK/.test(cfg.data[2][9]));
+  // нет личного токена — берётся общий; нет ни того, ни другого — понятная ошибка
+  delete env.props.user.META_TOKEN; env.run('refreshAll()');
+  assert.strictEqual(auth[auth.length - 1], 'Bearer SHARED');
+  delete env.props.script.META_TOKEN; env.run('refreshAll()');
+  assert.ok(/ни личный, ни общий/.test(cfg.data[2][9]), cfg.data[2][9]);
+  // чужую личную строку вручную не обновить
+  env.asUser('owner@example.com');
+  env.SpreadsheetApp.getActiveSheet = () => ({ getName: () => 'Отчёты', getActiveCell: () => ({ getRow: () => 3 }) });
+  assert.throws(() => env.run('refreshSelected()'), /личная строка anna@example.com/);
+});
+
+test('Команда: личные токены и входы OAuth видит только их владелец', () => {
+  const { env } = teamEnv();
+  env.asUser('anna@example.com');
+  env.ui.answers.push('1', '1', 'ANNA_TOKEN');                               // 1 — только для меня, 1 = META_TOKEN
+  env.run('setTokens()');
+  assert.strictEqual(env.props.user.META_TOKEN, 'ANNA_TOKEN');
+  assert.strictEqual(env.props.script.META_TOKEN, 'SHARED');                 // общий не тронут
+  env.asUser('owner@example.com');
+  assert.strictEqual(env.props.user.META_TOKEN, undefined);                  // другой участник его не видит
+  // OAuth: вход «для себя» сохраняется в свойствах того, кто вошёл
+  setApp(env, 'yandex', 'yid', 'ysecret12345');
+  env.asUser('anna@example.com');
+  env.routes.push({ match: (u) => u.includes('oauth.yandex.ru/token'), reply: { body: { access_token: 'YA_ANNA', refresh_token: 'R', expires_in: 3e7 } } });
+  env.run(`oauthCallback({parameter:{provider:'yandex', scope:'personal', code:'C1'}})`);
+  assert.strictEqual(JSON.parse(env.props.user.OAUTH_YANDEX).accessToken, 'YA_ANNA');
+  assert.ok(!('OAUTH_YANDEX' in env.props.script));
+  env.run('oauthShowStatus()');
+  assert.ok(/лично вы: ✓/.test(env.ui.alerts[env.ui.alerts.length - 1]));
+});
+
+test('Команда: общие строки по расписанию запускает один участник; у остальных — только свои', () => {
+  const { env, cfg, auth } = teamEnv();
+  cfg.data[1] = metaRow('Общая', '');
+  cfg.data[2] = metaRow('Анна', 'anna@example.com');
+  env.asUser('anna@example.com'); env.props.user.META_TOKEN = 'ANNA';
+  env.ui.answers.push('6'); env.run('enableDailyTrigger()');               // Анна включила первой — общие строки её
+  assert.strictEqual(env.props.script.SHARED_RUNNER, 'anna@example.com');
+  env.asUser('owner@example.com');
+  env.ui.answers.push('7'); env.run('enableDailyTrigger()');
+  assert.strictEqual(env.props.script.SHARED_RUNNER, 'anna@example.com');
+  assert.ok(/Общие строки запускает anna@example.com/.test(env.ui.alerts[env.ui.alerts.length - 1]));
+  env.run(`refreshAll({triggerUid: 't-owner'})`);                            // автообновление владельца
+  assert.deepStrictEqual(auth, []);                                          // ни общих, ни чужих
+  env.asUser('anna@example.com');
+  env.run(`refreshAll({triggerUid: 't-anna'})`);
+  assert.deepStrictEqual(auth, ['Bearer SHARED', 'Bearer ANNA']);
+  env.run('disableTriggers()');                                              // Анна выключила — общие строки освободились
+  assert.ok(!('SHARED_RUNNER' in env.props.script));
+});
+
+test('Команда: автообновление при занятом замке не пропадает, а повторяется; назначение строк; email в манифесте', () => {
+  const { env, cfg } = teamEnv();
+  cfg.data[1] = metaRow('Общая', ''); cfg.data[2] = metaRow('Б', ''); cfg.data[3] = metaRow('В', '');
+  env.LockService = { getScriptLock: () => ({ tryLock: () => false, releaseLock() {} }) };
+  env.run(`refreshAll({triggerUid: 't'})`);
+  assert.strictEqual(env.props.user.RESUME_ROW, '2');
+  assert.deepStrictEqual(env.triggers.map((t) => t.getHandlerFunction()), ['continueRefresh']);
+  env.triggers.length = 0; env.run('continueRefresh()');                    // всё ещё занято — пробует снова
+  assert.deepStrictEqual(env.triggers.map((t) => t.getHandlerFunction()), ['continueRefresh']);
+  // меню «Команда»: назначить выделенные строки себе / сделать общими
+  env.SpreadsheetApp.getActiveSheet = () => ({ getName: () => 'Отчёты', getActiveRange: () => ({ getRow: () => 2, getNumRows: () => 2 }) });
+  env.run('assignRowsToMe()');
+  assert.deepStrictEqual([cfg.data[1][12], cfg.data[2][12], cfg.data[3] && cfg.data[3][12]], ['owner@example.com', 'owner@example.com', '']);
+  env.run('makeRowsShared()');
+  assert.deepStrictEqual([cfg.data[1][12], cfg.data[2][12]], ['', '']);
+  const m = JSON.parse(fs.readFileSync(path.join(ROOT, 'appsscript.json'), 'utf8'));
+  assert.ok(m.oauthScopes.includes('https://www.googleapis.com/auth/userinfo.email'));
 });
 
 console.log(`\n${passed} тестов пройдено` + (process.exitCode ? ', ЕСТЬ ОШИБКИ' : ''));
