@@ -11,7 +11,7 @@
 
 // ===================== НАСТРОЙКИ =====================
 
-const VERSION = '2.22';
+const VERSION = '2.23';
 
 const CONFIG_SHEET = 'Отчёты';
 // Как показывать даты на листах с данными (значения остаются датами — сортировка и формулы работают).
@@ -35,6 +35,15 @@ const FX_AUTO_SOURCES = ['META', 'TIKTOK', 'YANDEX_DIRECT'];
 const META_API_VERSION = 'v26.0';
 const TIKTOK_API = 'https://business-api.tiktok.com/open_api/v1.3';
 const YANDEX_DIRECT_REPORTS_URL = 'https://api.direct.yandex.com/json/v5/reports';
+// Песочницы площадок: sandbox=1 в «Доп. параметрах» строки (TikTok, Директ). Данные условные, для проверки подключения.
+const TIKTOK_SANDBOX_API = 'https://sandbox-ads.tiktok.com/open_api/v1.3';
+const YANDEX_DIRECT_SANDBOX_REPORTS_URL = 'https://api-sandbox.direct.yandex.com/json/v5/reports';
+const DIRECT_SANDBOX_CLIENTS_URL = 'https://api-sandbox.direct.yandex.com/json/v5/clients';
+
+/** sandbox=1 / true / yes в «Доп. параметрах» — запросы идут в песочницу площадки. */
+function isSandbox_(extra) { return /^(1|true|yes|да)$/i.test(String((extra && extra.sandbox) || '').trim()); }
+/** Доп. параметры без служебных ключей (sandbox, campaign_id), чтобы они не ушли в API площадки. */
+function apiExtra_(extra) { const e = Object.assign({}, extra || {}); delete e.sandbox; delete e.campaign_id; return e; }
 const YANDEX_METRIKA_URL = 'https://api-metrika.yandex.net/stat/v1/data';
 
 const MAX_RUNTIME_MS = 4.5 * 60 * 1000;   // бюджет на прогон (лимит Google — 6 мин)
@@ -845,8 +854,8 @@ function tiktokAds_(c) {
         end_date: range[1],
         page: String(page),
         page_size: '1000'
-      }, c.extra);
-      const j = fetchJson_(TIKTOK_API + '/report/integrated/get/?' + qs_(params), { headers: { 'Access-Token': token } });
+      }, apiExtra_(c.extra));
+      const j = fetchJson_((isSandbox_(c.extra) ? TIKTOK_SANDBOX_API : TIKTOK_API) + '/report/integrated/get/?' + qs_(params), { headers: { 'Access-Token': token } });
       if (j.code !== 0) throw new Error('TikTok: ' + j.message + ' (code ' + j.code + ')');
       (j.data.list || []).forEach(it => {
         const o = Object.assign({}, it.dimensions, it.metrics);
@@ -970,6 +979,12 @@ function yandexDirect_(c) {
   };
   if (c.extra.goals) params.Goals = splitList_(c.extra.goals).map(Number).filter(n => !isNaN(n));
   if (c.extra.attribution) params.AttributionModels = splitList_(c.extra.attribution);
+  // campaign_id=123,456 — только эти кампании (в песочнице Директа отчёт возможен только по одной кампании)
+  if (c.extra.campaign_id) {
+    const ids = splitList_(c.extra.campaign_id).map(s => String(s).trim()).filter(Boolean);
+    if (!ids.length || ids.some(s => !/^\d+$/.test(s))) throw new Error('campaign_id: номера кампаний Директа через запятую, только цифры');
+    params.SelectionCriteria.Filter = [{ Field: 'CampaignId', Operator: 'IN', Values: ids }];
+  }
   params.ReportName = directReportName_(params);
 
   const headers = {
@@ -994,7 +1009,7 @@ function yandexDirect_(c) {
   const deadline = Math.min(Date.now() + 3 * 60 * 1000, RUN_DEADLINE ? RUN_DEADLINE - CHECK_MARGIN_MS : Infinity);
   while (true) {
     checkTime_();
-    const resp = UrlFetchApp.fetch(YANDEX_DIRECT_REPORTS_URL, opt);
+    const resp = UrlFetchApp.fetch(isSandbox_(c.extra) ? YANDEX_DIRECT_SANDBOX_REPORTS_URL : YANDEX_DIRECT_REPORTS_URL, opt);
     const code = resp.getResponseCode();
     if (code === 200) {
       const lines = resp.getContentText().split('\n').filter(l => l.trim() !== '');
@@ -1926,14 +1941,14 @@ function accountCurrency_(c) {
     cur = fetchJson_('https://graph.facebook.com/' + META_API_VERSION + '/' + acc + '?fields=currency',
       { headers: { Authorization: 'Bearer ' + getToken_('META_TOKEN') } }).currency;
   } else if (c.source === 'TIKTOK') {
-    const j = fetchJson_(TIKTOK_API + '/advertiser/info/?' + qs_({ advertiser_ids: JSON.stringify([c.account]), fields: JSON.stringify(['currency']) }),
+    const j = fetchJson_((isSandbox_(c.extra) ? TIKTOK_SANDBOX_API : TIKTOK_API) + '/advertiser/info/?' + qs_({ advertiser_ids: JSON.stringify([c.account]), fields: JSON.stringify(['currency']) }),
       { headers: { 'Access-Token': getToken_('TIKTOK_TOKEN') } });
     if (j.code !== 0) throw new Error('TikTok: ' + j.message + ' (code ' + j.code + ')');
     cur = ((j.data && j.data.list) || [])[0] && j.data.list[0].currency;
   } else if (c.source === 'YANDEX_DIRECT') {
     const headers = { Authorization: 'Bearer ' + getToken_('YANDEX_TOKEN'), 'Accept-Language': 'ru' };
     if (c.account) headers['Client-Login'] = c.account;
-    const j = fetchJson_(DIRECT_CLIENTS_URL, { method: 'post', contentType: 'application/json; charset=utf-8',
+    const j = fetchJson_(isSandbox_(c.extra) ? DIRECT_SANDBOX_CLIENTS_URL : DIRECT_CLIENTS_URL, { method: 'post', contentType: 'application/json; charset=utf-8',
       payload: JSON.stringify({ method: 'get', params: { FieldNames: ['Currency'] } }), headers: headers });
     if (j.error) throw new Error('Директ: ' + j.error.error_string + (j.error.error_detail ? ': ' + j.error.error_detail : '') + ' (код ' + j.error.error_code + ')');
     cur = ((j.result && j.result.Clients) || [])[0] && j.result.Clients[0].Currency;
